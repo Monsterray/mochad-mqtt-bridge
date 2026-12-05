@@ -38,6 +38,7 @@
     {"pattern": ".dockerignore", "owner": "image-build", "local_profile": "fast", "ubuntu_profile": "source", "docker": true},
     {"pattern": ".env.example", "owner": "runtime-configuration", "local_profile": "fast", "ubuntu_profile": "source"},
     {"pattern": ".gitignore", "owner": "repository-metadata", "local_profile": "docs", "ubuntu_profile": null},
+    {"pattern": ".gitattributes", "owner": "repository-metadata", "local_profile": "docs", "ubuntu_profile": "source"},
     {"pattern": "pytest.ini", "owner": "test-configuration", "local_profile": "fast", "ubuntu_profile": "source"},
     {"pattern": "requirements*.txt", "owner": "dependencies", "local_profile": "fast", "ubuntu_profile": "source", "docker": true},
     {"pattern": "VERSION", "owner": "release-version", "local_profile": "fast", "ubuntu_profile": "source", "docker": true}
