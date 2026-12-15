@@ -171,6 +171,8 @@ class MqttClient:
         self._connect_callback: ConnectionCallback | None = None
         self._disconnect_callback: DisconnectCallback | None = None
         self._connected = False
+        # Publishes paho refused (non-zero rc); the bridge adds this to its drop count.
+        self.publish_failures = 0
         self._disconnect_requested = False
 
         self._configure_client()
@@ -290,6 +292,17 @@ class MqttClient:
             qos=qos,
             retain=retain,
         )
+
+        rc = getattr(result, "rc", 0)
+        if isinstance(rc, int) and rc != 0:
+            self.publish_failures += 1
+            _LOG.warning(
+                "MQTT publish rejected topic=%s rc=%s failures=%d",
+                topic,
+                rc,
+                self.publish_failures,
+            )
+            return
 
         if wait:
             wait_for_publish = getattr(result, "wait_for_publish", None)

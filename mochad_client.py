@@ -29,6 +29,7 @@ FAILURE_LOG_INTERVAL_SECONDS = 60.0
 KEEPALIVE_IDLE_SECONDS = 30
 KEEPALIVE_INTERVAL_SECONDS = 10
 KEEPALIVE_PROBES = 3
+MAX_READ_BUFFER_CHARS = 64 * 1024
 
 
 class MochadIdleError(ConnectionError):
@@ -65,6 +66,8 @@ class MochadClient:
         self._socket_lock = threading.Lock()
         self.generation = 0
         self._awaiting_since: float | None = None
+        # Serializes writes so two threads never interleave bytes of two lines.
+        self._send_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._running = False
         self._thread: threading.Thread | None = None
@@ -218,7 +221,8 @@ class MochadClient:
         if self.debug_wire:
             _LOG.info("mochad tcp write line=%s", line)
 
-        sock.sendall((line + "\n").encode("utf-8"))
+        with self._send_lock:
+            sock.sendall((line + "\n").encode("utf-8"))
 
     def request_status(self) -> None:
         self.send_line("st")
@@ -327,6 +331,12 @@ class MochadClient:
                 )
 
             buffer += chunk
+
+            if "\n" not in buffer and len(buffer) > MAX_READ_BUFFER_CHARS:
+                raise ConnectionError(
+                    f"mochad sent {len(buffer)} chars without a newline; "
+                    "resetting the connection"
+                )
 
             while "\n" in buffer:
                 line, buffer = buffer.split("\n", 1)

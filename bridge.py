@@ -714,6 +714,13 @@ class Bridge:
         )
         return True
 
+    def _dropped_mqtt_publish_total(self) -> int:
+        """Publishes dropped while disconnected plus those paho refused."""
+        refused = getattr(self.clients.mqtt, "publish_failures", 0)
+        return getattr(self, "_dropped_mqtt_publishes", 0) + (
+            refused if isinstance(refused, int) else 0
+        )
+
     def _send_device_command(
         self,
         action: SendDeviceCommandAction,
@@ -1907,11 +1914,7 @@ class Bridge:
                     for confirmation in PhysicalConfirmation
                 },
             },
-            "dropped_mqtt_publishes": getattr(
-                self,
-                "_dropped_mqtt_publishes",
-                0,
-            ),
+            "dropped_mqtt_publishes": self._dropped_mqtt_publish_total(),
             **self._queue_status(),
             "mqtt": self._mqtt_status_payload(),
             "mochad": self._mochad_diagnostics_payload(),
