@@ -67,12 +67,15 @@ created from active environment-derived device settings. Existing files are
 not overwritten. The bridge polls it at
 `BRIDGE_CONFIG_RELOAD_INTERVAL_SECONDS`.
 
-`BRIDGE_COMMAND_QUEUE_TTL_SECONDS` (default `60`) limits how long a device
-command waits while mochad or its USB controller is not ready. The queue keeps
-only the newest command per address. A command older than the TTL is dropped
-when the queue drains. The bridge publishes a failed bridge response and counts
-it in `expired_device_commands` and `coalesced_device_commands` in the status
-payload. `queued_device_command_oldest_age_seconds` reports the oldest wait.
+`BRIDGE_COMMAND_QUEUE_TTL_SECONDS` (default `60`) must be finite and positive.
+The bridge checks age and USB readiness before each send, including repeats.
+Offline, it keeps the latest stateful ON/OFF per address. Action-only requests
+and relative changes such as DIM stay in order, subject to the same deadline
+and 100-command limit. Overflow drops the oldest request. A successful first
+TCP write triggers optimistic state or an unconfirmed action event. It does
+not confirm physical activation. Expired unsent requests produce a failed
+bridge response. Status includes `expired_device_commands`,
+`coalesced_device_commands` and `queued_device_command_oldest_age_seconds`.
 
 ```json
 {
