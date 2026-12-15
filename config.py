@@ -1125,6 +1125,8 @@ def _validate_config(config: Config) -> None:
     _validate_port("MOCHAD_PORT", config.mochad_port)
     _validate_port("MQTT_PORT", config.mqtt_port)
     _validate_topic_prefix("MQTT_BASE_TOPIC", config.mqtt_base_topic)
+    if "/" in config.mqtt_base_topic:
+        raise ConfigError("MQTT_BASE_TOPIC must contain exactly one topic level.")
     _validate_topic_prefix("MQTT_DISCOVERY_PREFIX", config.mqtt_discovery_prefix)
     if config.log_level.strip().upper() not in VALID_LOG_LEVELS:
         raise ConfigError(

@@ -274,7 +274,7 @@ class MqttClient:
         retain: bool = False,
         qos: int = 0,
         wait: bool = False,
-    ) -> None:
+    ) -> bool:
         serialized = self._serialize_payload(payload)
 
         if self.debug_wire:
@@ -302,7 +302,7 @@ class MqttClient:
                 rc,
                 self.publish_failures,
             )
-            return
+            return False
 
         if wait:
             wait_for_publish = getattr(result, "wait_for_publish", None)
@@ -315,7 +315,7 @@ class MqttClient:
                         topic,
                         exc,
                     )
-                    return
+                    return False
 
                 is_published = getattr(result, "is_published", None)
                 if callable(is_published) and not is_published():
@@ -324,12 +324,14 @@ class MqttClient:
                         topic,
                         PUBLISH_WAIT_TIMEOUT_SECONDS,
                     )
+                    return False
+        return True
 
     def publish_discovery(
         self,
         message: DiscoveryMessage,
-    ) -> None:
-        self.publish(
+    ) -> bool:
+        return self.publish(
             message.topic,
             message.payload,
             retain=message.retain,
