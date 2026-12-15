@@ -11,11 +11,12 @@ from __future__ import annotations
 import json
 import logging
 import os
+import queue
 import signal
 import threading
 import time
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -84,6 +85,7 @@ REPEATABLE_COMMANDS = {
 MAX_QUEUED_DEVICE_COMMANDS = 100
 MOCHAD_HEALTH_INTERVAL = 30.0
 MOCHAD_HEALTH_MAX_AGE = 60.0
+EXECUTOR_JOIN_TIMEOUT = 5.0
 
 
 @dataclass(slots=True)
@@ -195,6 +197,7 @@ class Bridge:
                 host=config.mochad_host,
                 port=config.mochad_port,
                 debug_wire=config.debug_wire,
+                idle_timeout=config.mochad_idle_timeout_seconds,
             ),
         )
         self.discovery_registry = DiscoveryRegistry(
@@ -223,6 +226,15 @@ class Bridge:
         self._health_file = Path(
             os.getenv("BRIDGE_HEALTH_FILE", DEFAULT_HEALTH_FILE)
         )
+        # One thread runs every state action, the device-command queue and
+        # command repeats (with their sleeps). The paho and mochad reader
+        # threads only enqueue work, so they return at once and the executor
+        # applies state changes and publishes them in one order. Until
+        # start() runs the executor, tasks run inline on the caller.
+        self._executor_queue: queue.Queue[Callable[[], None] | None] = (
+            queue.Queue()
+        )
+        self._executor_thread: threading.Thread | None = None
         self._wire_callbacks()
         _LOG.info(
             "Bridge initialized successfully elapsed=%.3fs",
@@ -257,6 +269,7 @@ class Bridge:
         started = time.monotonic()
         _LOG.info("Starting bridge transports")
         self._running = True
+        self._start_executor()
         _LOG.info(
             "Connecting to MQTT broker %s:%s",
             self.config.mqtt_host,
@@ -293,6 +306,7 @@ class Bridge:
             "mochad client stopped elapsed=%.3fs",
             time.monotonic() - started,
         )
+        self._stop_executor()
         self._publish_shutdown_status()
         self.clients.mqtt.disconnect()
         _LOG.info(
@@ -301,6 +315,64 @@ class Bridge:
         )
         self._write_health("stopped")
         _LOG.info("Bridge stopped elapsed=%.3fs", time.monotonic() - started)
+
+    def _start_executor(self) -> None:
+        thread = self._executor_thread
+        if thread is not None and thread.is_alive():
+            return
+        self._executor_thread = threading.Thread(
+            target=self._executor_loop,
+            name="bridge-executor",
+            daemon=True,
+        )
+        self._executor_thread.start()
+
+    def _stop_executor(self) -> None:
+        """Let queued work finish for a short time, then drop what is left."""
+        thread = self._executor_thread
+        if thread is None:
+            return
+        self._executor_queue.put(None)
+        if thread is not threading.current_thread():
+            thread.join(timeout=EXECUTOR_JOIN_TIMEOUT)
+        if thread.is_alive():
+            dropped = 0
+            try:
+                while True:
+                    if self._executor_queue.get_nowait() is not None:
+                        dropped += 1
+            except queue.Empty:
+                pass
+            # The sentinel was consumed above; put it back so the thread
+            # exits after the task it is running now.
+            self._executor_queue.put(None)
+            _LOG.warning(
+                "Bridge executor did not stop in %.1fs; dropped %d queued task(s)",
+                EXECUTOR_JOIN_TIMEOUT,
+                dropped,
+            )
+        self._executor_thread = None
+
+    def _executor_loop(self) -> None:
+        while True:
+            task = self._executor_queue.get()
+            if task is None:
+                return
+            try:
+                task()
+            except Exception:
+                _LOG.exception("Bridge executor task failed")
+
+    def _submit(self, task: Callable[..., None], *args) -> None:
+        """Queue task for the executor; run it inline if no executor runs."""
+        thread = self._executor_thread
+        if thread is None or not thread.is_alive():
+            task(*args)
+            return
+        if thread is threading.current_thread():
+            task(*args)
+            return
+        self._executor_queue.put(lambda: task(*args))
 
     def _publish_shutdown_status(self) -> None:
         if not self.clients.mqtt.connected:
@@ -834,6 +906,13 @@ class Bridge:
             )
             return
 
+        self._submit(self._apply_optimistic_update, address, command)
+
+    def _apply_optimistic_update(
+        self,
+        address: str,
+        command: Command,
+    ) -> None:
         self.execute_actions(
             self.state.request_command(
                 address,
@@ -843,6 +922,12 @@ class Bridge:
         )
 
     def _on_mqtt_bridge_command(
+        self,
+        message: MqttBridgeCommandMessage,
+    ) -> None:
+        self._submit(self._process_mqtt_bridge_command, message)
+
+    def _process_mqtt_bridge_command(
         self,
         message: MqttBridgeCommandMessage,
     ) -> None:
@@ -990,6 +1075,9 @@ class Bridge:
         )
 
     def _on_mqtt_connected(self) -> None:
+        self._submit(self._process_mqtt_connected)
+
+    def _process_mqtt_connected(self) -> None:
         _LOG.info("MQTT connected")
         self.execute_actions(self.state.mqtt_connected())
         self._publish_bridge_diagnostic_discovery()
@@ -999,6 +1087,12 @@ class Bridge:
         )
 
     def _on_mqtt_disconnected(
+        self,
+        reason_code: int | None = None,
+    ) -> None:
+        self._submit(self._process_mqtt_disconnected, reason_code)
+
+    def _process_mqtt_disconnected(
         self,
         reason_code: int | None = None,
     ) -> None:
@@ -1012,6 +1106,9 @@ class Bridge:
         self._write_health("starting")
 
     def _on_mochad_connected(self) -> None:
+        self._submit(self._process_mochad_connected)
+
+    def _process_mochad_connected(self) -> None:
         _LOG.info("mochad connected")
         self._last_health_request = time.monotonic()
         self._mochad_diagnostics.health_updated_monotonic = None
@@ -1022,6 +1119,12 @@ class Bridge:
         )
 
     def _on_mochad_disconnected(
+        self,
+        error: Exception | None = None,
+    ) -> None:
+        self._submit(self._process_mochad_disconnected, error)
+
+    def _process_mochad_disconnected(
         self,
         error: Exception | None = None,
     ) -> None:
@@ -1042,6 +1145,12 @@ class Bridge:
         self._write_health("starting")
 
     def _on_mochad_line(
+        self,
+        line: str,
+    ) -> None:
+        self._submit(self._process_mochad_line, line)
+
+    def _process_mochad_line(
         self,
         line: str,
     ) -> None:
