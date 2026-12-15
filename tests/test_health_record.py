@@ -33,9 +33,15 @@ def run_check(monkeypatch, path, **env):
     return healthcheck.main()
 
 
-def write(path, **fields):
-    record = {"status": "running", "timestamp": time.time(), **fields}
-    path.write_text(json.dumps(record), encoding="utf-8")
+def write(path, monkeypatch, *, disconnected_since=None, timestamp=None):
+    bridge = make_bridge(path.parent, monkeypatch)
+    bridge._health_file = path
+    bridge.clients.mochad.connected = disconnected_since is None
+    bridge._disconnected_since = disconnected_since
+    with monkeypatch.context() as clock:
+        if timestamp is not None:
+            clock.setattr(time, "time", lambda: timestamp)
+        bridge._write_health("running")
 
 
 def test_bridge_writes_json_record_atomically(tmp_path, monkeypatch):
@@ -94,25 +100,25 @@ def test_disconnected_since_tracks_connection(tmp_path, monkeypatch):
 
 def test_connected_record_is_healthy(tmp_path, monkeypatch):
     path = tmp_path / "h"
-    write(path, disconnected_since=None)
+    write(path, monkeypatch, disconnected_since=None)
     assert run_check(monkeypatch, path) == 0
 
 
 def test_short_disconnect_is_within_grace(tmp_path, monkeypatch):
     path = tmp_path / "h"
-    write(path, disconnected_since=time.time() - 30)
+    write(path, monkeypatch, disconnected_since=time.time() - 30)
     assert run_check(monkeypatch, path) == 0
 
 
 def test_long_disconnect_fails_after_grace(tmp_path, monkeypatch):
     path = tmp_path / "h"
-    write(path, disconnected_since=time.time() - 300)
+    write(path, monkeypatch, disconnected_since=time.time() - 300)
     assert run_check(monkeypatch, path) == 1
 
 
 def test_grace_is_configurable(tmp_path, monkeypatch):
     path = tmp_path / "h"
-    write(path, disconnected_since=time.time() - 300)
+    write(path, monkeypatch, disconnected_since=time.time() - 300)
     assert run_check(
         monkeypatch, path, BRIDGE_HEALTH_DISCONNECT_GRACE_SECONDS="600"
     ) == 0
@@ -120,7 +126,7 @@ def test_grace_is_configurable(tmp_path, monkeypatch):
 
 def test_liveness_only_mode_ignores_disconnect(tmp_path, monkeypatch):
     path = tmp_path / "h"
-    write(path, disconnected_since=time.time() - 300)
+    write(path, monkeypatch, disconnected_since=time.time() - 300)
     assert run_check(
         monkeypatch, path, BRIDGE_HEALTH_REQUIRE_CONNECTED="false"
     ) == 0
@@ -128,7 +134,7 @@ def test_liveness_only_mode_ignores_disconnect(tmp_path, monkeypatch):
 
 def test_stale_json_record_fails(tmp_path, monkeypatch):
     path = tmp_path / "h"
-    write(path, timestamp=time.time() - 100, disconnected_since=None)
+    write(path, monkeypatch, timestamp=time.time() - 100, disconnected_since=None)
     assert run_check(monkeypatch, path) == 1
 
 
@@ -152,3 +158,90 @@ def test_new_env_vars_are_wired_everywhere(name):
     for relative in (".env.example", "docker-compose.yml", "Dockerfile", "docs/configuration.md", "healthcheck.py"):
         text = (ROOT / relative).read_text(encoding="utf-8")
         assert re.search(rf"\b{name}\b", text), (relative, name)
+
+
+@pytest.mark.parametrize("fields", [
+    {"timestamp": float("nan")}, {"timestamp": float("inf")},
+    {"mqtt_connected": False, "mochad_connected": False, "disconnected_since": None},
+    {"mqtt_connected": False, "disconnected_since": float("nan")},
+    {"mochad_connected": False, "disconnected_since": float("inf")},
+    {"mqtt_connected": False, "disconnected_since": time.time() + 3600},
+    {"mqtt_connected": 1}, {"mochad_connected": "true"},
+    {"disconnected_since": time.time() - 10}, {"legacy": True},
+])
+def test_malformed_writer_record_fails(tmp_path, monkeypatch, fields):
+    path = tmp_path / "health"
+    write(path, monkeypatch)
+    record = json.loads(path.read_text())
+    record.update(fields)
+    path.write_text(json.dumps(record))
+    assert run_check(monkeypatch, path) == 1
+
+
+@pytest.mark.parametrize("key", ["mqtt_connected", "mochad_connected", "disconnected_since"])
+def test_missing_connection_fields_fail(tmp_path, monkeypatch, key):
+    path = tmp_path / "health"
+    write(path, monkeypatch)
+    record = json.loads(path.read_text())
+    del record[key]
+    path.write_text(json.dumps(record))
+    assert run_check(monkeypatch, path) == 1
+
+
+@pytest.mark.parametrize("key", ["BRIDGE_HEALTH_MAX_AGE_SECONDS", "BRIDGE_HEALTH_DISCONNECT_GRACE_SECONDS"])
+@pytest.mark.parametrize("value", ["NaN", "inf", "-1", "invalid"])
+def test_bad_health_limits_fail(tmp_path, monkeypatch, key, value):
+    path = tmp_path / "health"
+    write(path, monkeypatch)
+    assert run_check(monkeypatch, path, **{key: value}) == 1
+
+
+def test_signal_during_atomic_replace_stops_once_after_unlock(tmp_path, monkeypatch):
+    import signal
+    import threading
+
+    bridge = make_bridge(tmp_path, monkeypatch)
+    real = os.replace
+    records = []
+
+    def replace_and_signal(src, dst):
+        records.append(json.loads(Path(src).read_text())["status"])
+        if len(records) == 2:
+            assert bridge._health_lock.locked()
+            bridge._handle_shutdown_signal(signal.SIGTERM, None)
+        real(src, dst)
+
+    monkeypatch.setattr("bridge.os.replace", replace_and_signal)
+    runtime = threading.Thread(target=bridge.run_forever, daemon=True)
+    runtime.start()
+    runtime.join(2)
+    assert not runtime.is_alive()
+    assert records == ["starting", "starting", "stopped"]
+    assert json.loads(bridge._health_file.read_text())["status"] == "stopped"
+
+
+def test_health_samples_readiness_and_time_under_one_lock(tmp_path, monkeypatch):
+    from threading import Event, Thread
+
+    bridge = make_bridge(tmp_path, monkeypatch)
+    diagnostics = bridge._mochad_diagnostics
+    started, finished = Event(), Event()
+
+    def write_record():
+        started.set()
+        bridge._write_health("running")
+        finished.set()
+
+    with bridge._devices_lock:
+        diagnostics.usb_connected = True
+        writer = Thread(target=write_record)
+        writer.start()
+        assert started.wait(1)
+        assert not finished.wait(0.05)
+        diagnostics.transfers_ready = diagnostics.endpoints_ready = True
+        diagnostics.health_updated_monotonic = time.monotonic() - 5
+    writer.join(2)
+    assert finished.is_set()
+    record = json.loads(bridge._health_file.read_text())
+    assert record["usb_ready"] is True
+    assert 5 <= record["usb_health_age_seconds"] < 7

@@ -3,7 +3,7 @@ import time
 
 import pytest
 
-from mochad_client import MAX_READ_BUFFER_CHARS, MochadClient
+from mochad_client import MAX_LINE_BYTES, MochadClient
 from tests.test_mqtt_client import FakePahoClient, FakePublishResult
 from mqtt_client import MqttClient
 
@@ -60,7 +60,7 @@ def test_read_buffer_without_newline_is_capped_and_reconnects():
     with pytest.raises(ConnectionError, match="without a newline"):
         client._read_loop()
 
-    assert sock.reads * 4096 <= MAX_READ_BUFFER_CHARS + 4096
+    assert sock.reads * 4096 <= MAX_LINE_BYTES + 4096
 
 
 def test_oversized_buffer_with_newlines_is_not_rejected():
@@ -101,3 +101,72 @@ def test_publish_rc_zero_is_not_counted():
     client = MqttClient(host="h", client_factory=lambda _id: paho)
     client.publish("x10/a", "1")
     assert client.publish_failures == 0
+
+
+@pytest.mark.parametrize("extra", [b"", b"x", "é".encode()])
+def test_complete_line_byte_limit_and_reconnect(monkeypatch, extra):
+    # Split multibyte characters across recv calls. The first connection
+    # sends exactly 64 KiB or a longer line with the newline in the last chunk.
+    payload = "é".encode() * (MAX_LINE_BYTES // 2) + extra
+    offset = 0 if extra == b"x" else 1
+    chunks = [payload[:offset]] if offset else []
+    chunks.extend(payload[i:i + 4096] for i in range(offset, len(payload), 4096))
+    if len(chunks[-1]) == 4096:
+        chunks.append(b"")
+    chunks[-1] += b"\n"
+    chunks.append(b"")
+
+    class Stream:
+        def __init__(self, data):
+            self.data = iter(data)
+            self.closed = False
+
+        def settimeout(self, timeout):
+            pass
+
+        def recv(self, size):
+            data = next(self.data)
+            assert len(data) <= size
+            return data
+
+        def close(self):
+            self.closed = True
+
+    sockets = [Stream(chunks), Stream([b"reconnected\n", b""])]
+    peers = iter(sockets)
+    lines, errors = [], []
+    client = MochadClient("mochad", socket_factory=lambda a, t: next(peers))
+    client.set_line_callback(lines.append)
+    client.set_disconnect_callback(errors.append)
+
+    def reconnect(delay):
+        if len(errors) == 2:
+            client._running = False
+
+    monkeypatch.setattr(client, "_wait_before_reconnect", reconnect)
+    client._running = True
+    client._run()
+    assert all(sock.closed for sock in sockets)
+    if extra:
+        assert isinstance(errors[0], ConnectionError)
+        assert lines == ["reconnected"]
+    else:
+        assert errors[0] is None
+        assert lines == [payload.decode(), "reconnected"]
+
+
+def test_oversized_residual_after_complete_line_is_rejected():
+    chunks = iter([b"ok\n" + b"x" * 4093] + [b"x" * 4096] * 15 + [b"xxxx"])
+
+    class Sock:
+        def recv(self, size):
+            return next(chunks)
+
+    client = MochadClient("mochad")
+    lines = []
+    client.set_line_callback(lines.append)
+    client._socket = Sock()
+    client._running = True
+    with pytest.raises(ConnectionError, match="without a newline"):
+        client._read_loop()
+    assert lines == ["ok"]

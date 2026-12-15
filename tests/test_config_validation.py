@@ -35,8 +35,18 @@ def test_bad_topics_are_rejected(name, value):
         load(**{name: value})
 
 
-def test_good_multi_level_topic_is_accepted():
-    assert load(MQTT_BASE_TOPIC="home/x10").mqtt_base_topic == "home/x10"
+def test_multilevel_command_base_rejected_but_discovery_prefix_allowed():
+    with pytest.raises(ConfigError, match="MQTT_BASE_TOPIC"):
+        load(MQTT_BASE_TOPIC="home/x10")
+    assert load(MQTT_DISCOVERY_PREFIX="home/ha").mqtt_discovery_prefix == "home/ha"
+
+
+def test_loaded_namespace_round_trips_both_command_topics():
+    from topics import Topics
+
+    base = load(MQTT_BASE_TOPIC="lab").mqtt_base_topic
+    assert Topics.parse_command_topic(Topics.command("D1", base), base) == "D1"
+    assert Topics.parse_bridge_command_topic(Topics.bridge_command(base), base) is None
 
 
 def test_unknown_log_level_is_a_config_error():
@@ -90,3 +100,41 @@ def test_run_forever_survives_a_failing_reload():
         bridge.run_forever()
 
     assert calls["n"] == 3
+
+
+@pytest.mark.parametrize("failure", [OSError("broker unavailable"), False])
+def test_reload_retries_failed_discovery_without_a_new_signature(tmp_path, failure):
+    from dataclasses import replace
+    from models import DeviceConfig
+
+    bridge = make_bridge()
+    bridge._config_file_path = tmp_path / "bridge.json"
+    bridge._config_file_path.write_text("{}")
+    new = replace(bridge.config, devices={"D1": DeviceConfig("D1", "Lamp")})
+    mqtt = bridge.clients.mqtt
+    publish = mqtt.publish_discovery
+    attempts = []
+
+    def flaky(message):
+        attempts.append(message)
+        if len(attempts) == 1:
+            if isinstance(failure, Exception):
+                raise failure
+            return failure
+        publish(message)
+
+    with patch("bridge.load_config", return_value=new) as load_config, patch.object(
+        mqtt, "publish_discovery", side_effect=flaky
+    ), patch.object(bridge, "_run_discovery_cleanup", return_value={"success": True}):
+        bridge._check_config_file_reload(force=True)
+        assert bridge.devices["D1"].name == "Lamp"
+        assert bridge._reload_discovery_pending
+        bridge._next_config_reload_check = 0
+        bridge._check_config_file_reload()
+        assert not bridge._reload_discovery_pending
+        assert attempts[0] in mqtt.discovery_messages
+        assert load_config.call_count == 1
+        count = len(attempts)
+        bridge._next_config_reload_check = 0
+        bridge._check_config_file_reload()
+        assert len(attempts) == count
