@@ -63,6 +63,8 @@ class MochadClient:
         self._socket_factory = socket_factory or socket.create_connection
         self._socket: socket.socket | None = None
         self._socket_lock = threading.Lock()
+        self.generation = 0
+        self._awaiting_since: float | None = None
         self._stop_event = threading.Event()
         self._running = False
         self._thread: threading.Thread | None = None
@@ -134,8 +136,9 @@ class MochadClient:
                 return
 
             self._socket = sock
+            self.generation += 1
+            self._awaiting_since = None
 
-        self._failures = 0
         self._reported_connected = True
 
         if self._connect_callback:
@@ -183,6 +186,9 @@ class MochadClient:
     def send_line(
         self,
         line: str,
+        *,
+        expect_reply: bool = False,
+        generation: int | None = None,
     ) -> None:
         line = line.rstrip("\r\n")
 
@@ -201,6 +207,10 @@ class MochadClient:
 
         with self._socket_lock:
             sock = self._socket
+            if generation is not None and generation != self.generation:
+                raise ConnectionError("mochad connection changed")
+            if expect_reply and self._awaiting_since is None:
+                self._awaiting_since = time.monotonic()
 
         if sock is None:
             raise ConnectionError("mochad is not connected.")
@@ -231,7 +241,7 @@ class MochadClient:
                 break
 
             if self._reported_connected:
-                # Connected -> disconnected: log once and start backoff over.
+                # Only incoming data resets backoff. An immediate EOF is a failure.
                 if error is not None:
                     _LOG.warning("mochad transport disconnected: %s", error)
             else:
@@ -277,7 +287,6 @@ class MochadClient:
 
     def _read_loop(self) -> None:
         buffer = ""
-        last_received = time.monotonic()
 
         while self._running and not self._stop_event.is_set():
             with self._socket_lock:
@@ -289,9 +298,12 @@ class MochadClient:
             try:
                 data = sock.recv(4096)
             except TimeoutError:
+                with self._socket_lock:
+                    awaiting = self._awaiting_since
                 if (
                     self.idle_timeout
-                    and time.monotonic() - last_received > self.idle_timeout
+                    and awaiting is not None
+                    and time.monotonic() - awaiting > self.idle_timeout
                 ):
                     raise MochadIdleError(
                         f"no data from mochad for {self.idle_timeout:g} s"
@@ -301,7 +313,9 @@ class MochadClient:
             if not data:
                 return
 
-            last_received = time.monotonic()
+            self._failures = 0
+            with self._socket_lock:
+                self._awaiting_since = None
 
             chunk = data.decode("utf-8", errors="replace")
 
