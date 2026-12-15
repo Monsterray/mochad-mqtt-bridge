@@ -128,7 +128,11 @@ def test_stop_with_stuck_task_drops_and_logs(monkeypatch, caplog):
     bridge._executor_queue.put(lambda: None)
     with caplog.at_level("WARNING"):
         bridge._stop_executor()
+    worker = bridge._executor_thread
+    assert worker is not None and worker.is_alive()
     release.set()
+    worker.join(2)
+    assert not worker.is_alive()
     assert "dropped 1 queued task" in caplog.text
 
 
@@ -176,18 +180,22 @@ def test_idle_socket_reconnects_once_and_reports_one_disconnect():
     connects, disconnects = [], []
     client = MochadClient(
         "mochad",
-        reconnect_delay=30.0,  # keep the second attempt out of the test window
+        reconnect_delay=0.01,
         read_timeout=0.01,
         idle_timeout=0.1,
         socket_factory=factory,
     )
-    client.set_connect_callback(lambda: connects.append(1))
+    def probe():
+        connects.append(1)
+        client.send_line("health", expect_reply=True)
+
+    client.set_connect_callback(probe)
     client.set_disconnect_callback(disconnects.append)
     client.start()
     try:
-        assert wait_until(lambda: len(disconnects) == 1)
-        assert len(sockets) == 1 and sockets[0].closed
-        assert len(connects) == 1
+        assert wait_until(lambda: len(connects) == 2)
+        assert sockets[0].closed and not sockets[1].closed
+        assert len(disconnects) == 1
         assert "no data from mochad" in str(disconnects[0])
     finally:
         client.stop()
@@ -218,6 +226,7 @@ def test_data_resets_idle_timer():
         socket_factory=lambda a, t: Chatty(),
     )
     errors = []
+    client.set_connect_callback(lambda: client.send_line("health", expect_reply=True))
     client.set_disconnect_callback(errors.append)
     client.start()
     try:
@@ -311,3 +320,180 @@ def test_idle_timeout_env_var_documented_everywhere():
     root = Path(__file__).resolve().parent.parent
     for name in (".env.example", "docker-compose.yml", "docs/configuration.md"):
         assert "MOCHAD_IDLE_TIMEOUT_SECONDS" in (root / name).read_text(), name
+
+
+def test_blocked_executor_bounds_admission_and_rejects_expired_work(monkeypatch):
+    from tests.test_queue_ttl import usb
+
+    bridge = make_bridge()
+    entered, release = threading.Event(), threading.Event()
+    clock = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    bridge._start_executor()
+    try:
+        bridge._submit(lambda: (entered.set(), release.wait(3)))
+        assert entered.wait(2)
+        bridge._on_mochad_line(usb(True))
+        for _ in range(300):
+            bridge._on_mqtt_command(command("D1", "ON"))
+        assert 0 < bridge._executor_queue.qsize() <= 256
+        clock[0] = 161.0
+    finally:
+        release.set()
+        bridge._stop_executor()
+    assert "D1" not in bridge.devices
+    assert bridge.state.snapshot() == {}
+    assert not bridge.clients.mochad.sent_lines
+    assert bridge._mochad_diagnostics.health_updated_monotonic is None
+    assert bridge._queue_status()["expired_device_commands"] > 0
+
+
+def test_delayed_command_and_ready_reply_cannot_cross_reconnect(tmp_path):
+    from tests.test_queue_ttl import usb
+
+    bridge = make_bridge()
+    bridge._health_file = tmp_path / "health"
+    bridge.clients.mochad.request_status = lambda: None
+    bridge._on_mochad_line(usb(False))
+    bridge._on_mqtt_command(command("D2", "ON"))
+    release = threading.Event()
+    bridge._start_executor()
+    try:
+        bridge._submit(lambda: release.wait(3))
+        bridge._on_mqtt_command(command("D1", "ON"))
+        bridge._on_mochad_line(usb(True))
+        bridge._on_mochad_disconnected()
+        bridge._on_mochad_connected()
+        bridge._on_mochad_line(usb(True))
+    finally:
+        release.set()
+        bridge._stop_executor()
+    assert "D1" not in bridge.state.snapshot()
+    assert bridge.state.snapshot()["D2"].pending_command is None
+    assert not any(line.startswith("rf") for line in bridge.clients.mochad.sent_lines)
+
+
+def test_control_event_runs_between_repeats_and_shutdown_interrupts_delay(tmp_path):
+    from tests.test_queue_ttl import usb
+
+    bridge = make_bridge()
+    bridge._health_file = tmp_path / "health"
+    bridge.devices["D1"] = replace(
+        bridge._device_config("D1"), command_repeats=3, command_repeat_delay_ms=5000
+    )
+    bridge._start_executor()
+    try:
+        bridge._on_mqtt_command(command("D1", "ON"))
+        assert wait_until(lambda: bridge._repeat is not None, timeout=1)
+        bridge._on_mochad_line(usb(False))
+        assert wait_until(lambda: bridge._mochad_diagnostics.usb_connected is False, timeout=1)
+    finally:
+        start = time.monotonic()
+        bridge.stop()
+    assert time.monotonic() - start < 1
+    assert bridge.clients.mochad.sent_lines == ["rf D1 on"]
+
+
+def test_shutdown_closes_admission_before_final_retained_publish(monkeypatch, tmp_path):
+    import bridge as module
+
+    monkeypatch.setattr(module, "EXECUTOR_JOIN_TIMEOUT", 0.05)
+    bridge = make_bridge()
+    bridge._health_file = tmp_path / "health"
+    entered, release = threading.Event(), threading.Event()
+    bridge._start_executor()
+    worker = bridge._executor_thread
+    bridge._submit(lambda: (entered.set(), release.wait(3)))
+    assert entered.wait(2)
+    bridge._on_mqtt_command(command("D1", "ON"))
+    stopping = threading.Thread(target=bridge.stop)
+    stopping.start()
+    try:
+        assert wait_until(lambda: bridge._stopping)
+        time.sleep(0.1)
+        assert bridge._executor_thread is worker and worker.is_alive()
+        assert not bridge.clients.mqtt.availability
+        bridge._on_mqtt_command(command("D2", "ON"))
+        bridge._on_mqtt_connected()
+    finally:
+        release.set()
+        stopping.join(2)
+    assert not stopping.is_alive()
+    bridge._on_mqtt_command(command("D3", "ON"))
+    assert not bridge.clients.mochad.sent_lines
+    assert bridge.state.snapshot() == {}
+    assert bridge.clients.mqtt.availability == [(False, True, 1, True)]
+    assert bridge.clients.mqtt.status_payloads[-1][0]["status"] == "shutdown"
+
+
+def test_quiet_legacy_and_short_timeout_between_polls(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+
+    class Quiet(SilentSocket):
+        def recv(self, size):
+            now[0] += 30
+            if now[0] == 150:
+                client.send_line("health", expect_reply=True)
+                return b"reply\n"
+            if now[0] == 210:
+                return b""
+            raise TimeoutError
+
+    client = MochadClient("mochad", idle_timeout=10, socket_factory=lambda a, t: Quiet())
+    client.connect()
+    client._running = True
+    client._read_loop()
+    assert now[0] == 210
+    client.disconnect()
+
+
+def test_accept_then_close_keeps_backing_off(monkeypatch):
+    class Eof(SilentSocket):
+        def recv(self, size):
+            return b""
+
+    client = MochadClient("mochad", socket_factory=lambda a, t: Eof())
+    delays = []
+
+    def wait(delay):
+        delays.append(delay)
+        if len(delays) == 5:
+            client._running = False
+
+    monkeypatch.setattr(client, "_wait_before_reconnect", wait)
+    monkeypatch.setattr("mochad_client.random.uniform", lambda a, b: 1)
+    client._running = True
+    client._run()
+    assert delays == [5, 10, 20, 40, 60]
+
+
+def test_delayed_ready_reply_keeps_original_sample_time(monkeypatch):
+    from tests.test_queue_ttl import usb
+
+    bridge = make_bridge()
+    now = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    release = threading.Event()
+    bridge._start_executor()
+    try:
+        bridge._submit(lambda: release.wait(2))
+        bridge._on_mochad_line(usb(True))
+        now[0] = 149
+    finally:
+        release.set()
+        bridge._stop_executor()
+    assert bridge._mochad_diagnostics.health_updated_monotonic == 100
+    now[0] = 161
+    assert bridge._device_command_queue_reason() is not None
+
+
+def test_transport_refuses_old_socket_generation():
+    client = MochadClient("mochad", socket_factory=lambda a, t: SilentSocket())
+    client.connect()
+    old = client.generation
+    client.disconnect()
+    client.connect()
+    with pytest.raises(ConnectionError, match="connection changed"):
+        client.send_line("rf D1 on", generation=old)
+    client.disconnect()
