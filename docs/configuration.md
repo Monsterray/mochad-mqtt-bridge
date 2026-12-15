@@ -68,16 +68,16 @@ created from active environment-derived device settings. Existing files are
 not overwritten. The bridge polls it at
 `BRIDGE_CONFIG_RELOAD_INTERVAL_SECONDS`.
 
-`MOCHAD_IDLE_TIMEOUT_SECONDS` (default `120`) sets how long the bridge waits
-for any data from mochad before it closes the socket and reconnects. This
-detects a half-open connection that the OS never reports as closed. The bridge
-polls mochad health every 30 seconds, so a healthy link is never idle for long.
-The bridge also turns on TCP keepalive for the mochad socket. After a failed
-connection the bridge waits 5 seconds, then doubles the wait (with jitter) up
-to 60 seconds. It reports a mochad disconnect once per outage.
+`MOCHAD_IDLE_TIMEOUT_SECONDS` (default `120`) must be finite and positive.
+After a periodic health poll, the bridge reconnects if no data arrives within
+this interval. A short timeout does not apply between polls. Quiet legacy
+servers use TCP keepalive alone. Failed connections and immediate EOFs use
+exponential backoff with jitter from 5 to 60 seconds. Incoming data resets it.
 
 `BRIDGE_COMMAND_QUEUE_TTL_SECONDS` (default `60`) must be finite and positive.
-The bridge checks age and USB readiness before each send, including repeats.
+Age starts at callback receipt. The bridge checks age and USB readiness before
+each send, including repeats. The worker accepts up to 256 waiting callbacks.
+It drops excess work and discards stale callbacks when the connection changes.
 Offline, it keeps the latest stateful ON/OFF per address. Action-only requests
 and relative changes such as DIM stay in order, subject to the same deadline
 and 100-command limit. Overflow drops the oldest request. A successful first
