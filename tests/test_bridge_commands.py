@@ -639,7 +639,7 @@ class BridgeShutdownTests(unittest.TestCase):
 
         with self.assertLogs("bridge", level="INFO") as logs:
             bridge._on_mochad_disconnected()
-            bridge._on_mqtt_disconnected(reason_code=128)
+            bridge._on_mqtt_disconnected(reason_code=135)
 
         output = " ".join(logs.output)
         self.assertIn("mochad connection closed during bridge shutdown", output)

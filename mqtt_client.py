@@ -458,6 +458,24 @@ class MqttClient:
         flags,
         *args,
     ) -> None:
+        reason_code = args[0] if args else None
+        if self._reason_is_failure(reason_code):
+            self._connected = False
+            _LOG.error(
+                "MQTT connection refused reason=%s code=%s",
+                self._reason_code_label(reason_code),
+                self._reason_code_as_int(reason_code),
+            )
+            if self._is_authorization_failure(
+                reason_code,
+                self._reason_code_label(reason_code),
+            ):
+                _LOG.error(
+                    "MQTT authorization failed; check MQTT_USERNAME, "
+                    "MQTT_PASSWORD, and broker ACLs."
+                )
+            return
+
         self._connected = True
         self.subscribe_commands()
 
@@ -487,14 +505,16 @@ class MqttClient:
         reason_number = self._reason_code_as_int(reason_code)
 
         _LOG.warning(
-            "MQTT disconnected reason=%s",
+            "MQTT disconnected reason=%s code=%s",
             reason_label,
+            reason_number,
         )
 
         if self._is_authorization_failure(reason_code, reason_label):
             _LOG.error(
-                "MQTT authorization failed; check MQTT_USERNAME, "
-                "MQTT_PASSWORD, and broker ACLs."
+                "MQTT authorization failed code=%s; check MQTT_USERNAME, "
+                "MQTT_PASSWORD, and broker ACLs.",
+                reason_number,
             )
 
         if self._disconnect_callback:
@@ -691,6 +711,18 @@ class MqttClient:
         return str(reason_code)
 
     @classmethod
+    def _reason_is_failure(cls, reason_code) -> bool:
+        if reason_code is None:
+            return False
+
+        flag = getattr(reason_code, "is_failure", None)
+        if flag is not None:
+            return bool(flag() if callable(flag) else flag)
+
+        number = cls._reason_code_as_int(reason_code)
+        return number is not None and number != 0
+
+    @classmethod
     def _is_authorization_failure(
         cls,
         reason_code,
@@ -699,7 +731,7 @@ class MqttClient:
         normalized = reason_label.strip().lower().replace("_", " ")
 
         return (
-            cls._reason_code_as_int(reason_code) == 128
+            cls._reason_code_as_int(reason_code) in (134, 135)
             or "not authorised" in normalized
             or "not authorized" in normalized
             or "bad user name or password" in normalized
