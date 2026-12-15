@@ -38,6 +38,7 @@ DEFAULT_DISCOVERY_REGISTRY_PATH = "/config/discovery_registry.json"
 DEFAULT_CONFIG_FILE = "/config/bridge.json"
 DEFAULT_BASE_TOPIC = "x10"
 DEFAULT_CONFIG_RELOAD_INTERVAL_SECONDS = 5.0
+DEFAULT_COMMAND_QUEUE_TTL_SECONDS = 60.0
 DEFAULT_COMMAND_REPEATS = 1
 DEFAULT_COMMAND_REPEAT_DELAY_MS = 150
 MAX_COMMAND_REPEATS = 5
@@ -105,6 +106,8 @@ class Config:
     config_reload_interval_seconds: float = (
         DEFAULT_CONFIG_RELOAD_INTERVAL_SECONDS
     )
+
+    command_queue_ttl_seconds: float = DEFAULT_COMMAND_QUEUE_TTL_SECONDS
 
     use_friendly_names: bool = True
 
@@ -1029,6 +1032,11 @@ def load_config() -> Config:
         config_reload_interval_seconds=_get_float(
             "BRIDGE_CONFIG_RELOAD_INTERVAL_SECONDS",
             DEFAULT_CONFIG_RELOAD_INTERVAL_SECONDS,
+        ),
+
+        command_queue_ttl_seconds=_get_float(
+            "BRIDGE_COMMAND_QUEUE_TTL_SECONDS",
+            DEFAULT_COMMAND_QUEUE_TTL_SECONDS,
         ),
 
         use_friendly_names=use_friendly_names,

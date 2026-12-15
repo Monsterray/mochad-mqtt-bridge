@@ -215,8 +215,12 @@ class Bridge:
         self._running = False
         self._stopping = False
         self._dropped_mqtt_publishes = 0
-        self._queued_device_commands: deque[SendDeviceCommandAction] = deque()
+        self._queued_device_commands: deque[
+            tuple[SendDeviceCommandAction, float]
+        ] = deque()
         self._dropped_device_commands = 0
+        self._expired_device_commands = 0
+        self._coalesced_device_commands = 0
         self._health_file = Path(
             os.getenv("BRIDGE_HEALTH_FILE", DEFAULT_HEALTH_FILE)
         )
@@ -624,8 +628,28 @@ class Bridge:
         action: SendDeviceCommandAction,
         reason: str,
     ) -> None:
+        self._expire_queued_device_commands()
+
+        # Keep only the newest command per address. An older ON must not
+        # replay after a newer OFF.
+        kept = deque(
+            entry
+            for entry in self._queued_device_commands
+            if entry[0].address != action.address
+        )
+        coalesced = len(self._queued_device_commands) - len(kept)
+        if coalesced:
+            self._coalesced_device_commands += coalesced
+            _LOG.info(
+                "Coalesced queued device commands address=%s replaced=%d newest=%s",
+                action.address,
+                coalesced,
+                action.command.name,
+            )
+        self._queued_device_commands = kept
+
         if len(self._queued_device_commands) >= MAX_QUEUED_DEVICE_COMMANDS:
-            dropped = self._queued_device_commands.popleft()
+            dropped, _ = self._queued_device_commands.popleft()
             self._dropped_device_commands += 1
             _LOG.warning(
                 "Dropping oldest queued device command address=%s command=%s dropped=%d",
@@ -634,7 +658,7 @@ class Bridge:
                 self._dropped_device_commands,
             )
 
-        self._queued_device_commands.append(action)
+        self._queued_device_commands.append((action, time.monotonic()))
         _LOG.warning(
             "Queued device command until mochad USB is ready address=%s command=%s reason=%s queued=%d",
             action.address,
@@ -649,8 +673,54 @@ class Bridge:
                 retain=True,
             )
 
+    def _expire_queued_device_commands(self) -> int:
+        ttl = self.config.command_queue_ttl_seconds
+        now = time.monotonic()
+        expired = 0
+
+        while (
+            self._queued_device_commands
+            and now - self._queued_device_commands[0][1] > ttl
+        ):
+            action, queued_at = self._queued_device_commands.popleft()
+            expired += 1
+            self._expired_device_commands += 1
+            age = now - queued_at
+            _LOG.warning(
+                "Dropped expired queued device command address=%s command=%s age=%.1fs ttl=%.1fs expired=%d",
+                action.address,
+                action.command.name,
+                age,
+                ttl,
+                self._expired_device_commands,
+            )
+            if self.clients.mqtt.connected:
+                self.clients.mqtt.publish_bridge_response(
+                    {
+                        "command": None,
+                        "success": False,
+                        "message": (
+                            f"Queued command {action.command.name} for "
+                            f"{action.address} expired after {age:.0f}s "
+                            f"(ttl {ttl:.0f}s) and was not sent"
+                        ),
+                        "address": action.address,
+                        "device_command": action.command.name,
+                        "timestamp": time.time(),
+                    },
+                    retain=False,
+                )
+
+        return expired
+
     def _flush_queued_device_commands(self) -> None:
+        expired = self._expire_queued_device_commands()
         if not self._queued_device_commands:
+            if expired and self.clients.mqtt.connected:
+                self.clients.mqtt.publish_status(
+                    self._bridge_status_payload(),
+                    retain=True,
+                )
             return
 
         queue_reason = self._device_command_queue_reason()
@@ -668,11 +738,11 @@ class Bridge:
         )
 
         while self._queued_device_commands:
-            action = self._queued_device_commands.popleft()
+            action, queued_at = self._queued_device_commands.popleft()
             try:
                 self._send_device_command(action)
             except (ConnectionError, OSError) as exc:
-                self._queued_device_commands.appendleft(action)
+                self._queued_device_commands.appendleft((action, queued_at))
                 _LOG.warning(
                     "Paused queued device command flush address=%s command=%s error=%s queued=%d",
                     action.address,
@@ -766,6 +836,31 @@ class Bridge:
                 message.device,
                 message.topic,
             )
+            return
+
+        if not self._address_allowed_by_config(address):
+            # Do not create a device (or discovery) for an address the
+            # operator excluded with X10_HOUSECODES.
+            _LOG.warning(
+                "Ignoring MQTT command for address excluded by X10_HOUSECODES device=%s command=%s",
+                address,
+                command.name,
+            )
+            if self.clients.mqtt.connected:
+                self.clients.mqtt.publish_bridge_response(
+                    {
+                        "command": None,
+                        "success": False,
+                        "message": (
+                            f"Address {address} is excluded by "
+                            "X10_HOUSECODES; command ignored"
+                        ),
+                        "address": address,
+                        "device_command": command.name,
+                        "timestamp": time.time(),
+                    },
+                    retain=False,
+                )
             return
 
         device = self._device_config(address)
@@ -1646,6 +1741,25 @@ class Bridge:
                 self,
                 "_dropped_device_commands",
                 0,
+            ),
+            "expired_device_commands": getattr(
+                self,
+                "_expired_device_commands",
+                0,
+            ),
+            "coalesced_device_commands": getattr(
+                self,
+                "_coalesced_device_commands",
+                0,
+            ),
+            "queued_device_command_oldest_age_seconds": (
+                round(
+                    time.monotonic()
+                    - self._queued_device_commands[0][1],
+                    1,
+                )
+                if getattr(self, "_queued_device_commands", None)
+                else None
             ),
             "mqtt": self._mqtt_status_payload(),
             "mochad": self._mochad_diagnostics_payload(),
