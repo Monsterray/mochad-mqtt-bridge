@@ -39,6 +39,7 @@ DEFAULT_DISCOVERY_REGISTRY_PATH = "/config/discovery_registry.json"
 DEFAULT_CONFIG_FILE = "/config/bridge.json"
 DEFAULT_BASE_TOPIC = "x10"
 DEFAULT_CONFIG_RELOAD_INTERVAL_SECONDS = 5.0
+DEFAULT_MOCHAD_IDLE_TIMEOUT_SECONDS = 120.0
 DEFAULT_COMMAND_QUEUE_TTL_SECONDS = 60.0
 DEFAULT_COMMAND_REPEATS = 1
 DEFAULT_COMMAND_REPEAT_DELAY_MS = 150
@@ -109,6 +110,8 @@ class Config:
     )
 
     command_queue_ttl_seconds: float = DEFAULT_COMMAND_QUEUE_TTL_SECONDS
+
+    mochad_idle_timeout_seconds: float = DEFAULT_MOCHAD_IDLE_TIMEOUT_SECONDS
 
     use_friendly_names: bool = True
 
@@ -1038,6 +1041,11 @@ def load_config() -> Config:
         command_queue_ttl_seconds=_get_float(
             "BRIDGE_COMMAND_QUEUE_TTL_SECONDS",
             DEFAULT_COMMAND_QUEUE_TTL_SECONDS,
+        ),
+
+        mochad_idle_timeout_seconds=_get_float(
+            "MOCHAD_IDLE_TIMEOUT_SECONDS",
+            DEFAULT_MOCHAD_IDLE_TIMEOUT_SECONDS,
         ),
 
         use_friendly_names=use_friendly_names,

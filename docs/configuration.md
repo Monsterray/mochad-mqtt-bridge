@@ -8,6 +8,7 @@ also persisted in `/config/bridge.json`.
 ```text
 MOCHAD_HOST
 MOCHAD_PORT
+MOCHAD_IDLE_TIMEOUT_SECONDS
 PUID
 PGID
 TZ
@@ -66,6 +67,14 @@ Repeat count defaults to `1`, delay defaults to `150` milliseconds, and only
 created from active environment-derived device settings. Existing files are
 not overwritten. The bridge polls it at
 `BRIDGE_CONFIG_RELOAD_INTERVAL_SECONDS`.
+
+`MOCHAD_IDLE_TIMEOUT_SECONDS` (default `120`) sets how long the bridge waits
+for any data from mochad before it closes the socket and reconnects. This
+detects a half-open connection that the OS never reports as closed. The bridge
+polls mochad health every 30 seconds, so a healthy link is never idle for long.
+The bridge also turns on TCP keepalive for the mochad socket. After a failed
+connection the bridge waits 5 seconds, then doubles the wait (with jitter) up
+to 60 seconds. It reports a mochad disconnect once per outage.
 
 `BRIDGE_COMMAND_QUEUE_TTL_SECONDS` (default `60`) must be finite and positive.
 The bridge checks age and USB readiness before each send, including repeats.
