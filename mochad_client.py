@@ -29,7 +29,7 @@ FAILURE_LOG_INTERVAL_SECONDS = 60.0
 KEEPALIVE_IDLE_SECONDS = 30
 KEEPALIVE_INTERVAL_SECONDS = 10
 KEEPALIVE_PROBES = 3
-MAX_READ_BUFFER_CHARS = 64 * 1024
+MAX_LINE_BYTES = 64 * 1024
 
 
 class MochadIdleError(ConnectionError):
@@ -290,7 +290,7 @@ class MochadClient:
         self._stop_event.wait(delay)
 
     def _read_loop(self) -> None:
-        buffer = ""
+        buffer = bytearray()
 
         while self._running and not self._stop_event.is_set():
             with self._socket_lock:
@@ -321,26 +321,15 @@ class MochadClient:
             with self._socket_lock:
                 self._awaiting_since = None
 
-            chunk = data.decode("utf-8", errors="replace")
-
             if self.debug_wire:
-                _LOG.info(
-                    "mochad tcp read bytes=%d data=%r",
-                    len(data),
-                    chunk,
-                )
+                _LOG.info("mochad tcp read bytes=%d data=%r", len(data), data)
 
-            buffer += chunk
-
-            if "\n" not in buffer and len(buffer) > MAX_READ_BUFFER_CHARS:
-                raise ConnectionError(
-                    f"mochad sent {len(buffer)} chars without a newline; "
-                    "resetting the connection"
-                )
-
-            while "\n" in buffer:
-                line, buffer = buffer.split("\n", 1)
-                line = line.strip("\r\n")
+            buffer.extend(data)
+            while (end := buffer.find(b"\n")) >= 0:
+                if end > MAX_LINE_BYTES:
+                    raise ConnectionError(f"mochad line exceeds {MAX_LINE_BYTES} bytes")
+                line = buffer[:end].rstrip(b"\r").decode("utf-8", errors="replace")
+                del buffer[:end + 1]
 
                 if self.debug_wire:
                     _LOG.info(
@@ -353,3 +342,8 @@ class MochadClient:
                         self._line_callback(line)
                     except Exception:
                         _LOG.exception("mochad line callback failed")
+
+            if len(buffer) > MAX_LINE_BYTES:
+                raise ConnectionError(
+                    f"mochad sent {len(buffer)} bytes without a newline"
+                )
