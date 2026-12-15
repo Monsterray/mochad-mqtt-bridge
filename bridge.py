@@ -479,12 +479,24 @@ class Bridge:
         self.start()
 
         while self._running:
-            self._check_config_file_reload()
-            self._poll_mochad_health()
-            self._write_health(
-                "running" if self.state.available else "starting"
-            )
+            # A failure in one step must not end the loop: the heartbeat and
+            # the bridge itself would stop with it.
+            for step in (
+                self._check_config_file_reload,
+                self._poll_mochad_health,
+                self._write_running_health,
+            ):
+                try:
+                    step()
+                except Exception:
+                    _LOG.exception(
+                        "Bridge maintenance step failed step=%s; continuing",
+                        getattr(step, "__name__", step),
+                    )
             time.sleep(1)
+
+    def _write_running_health(self) -> None:
+        self._write_health("running" if self.state.available else "starting")
 
     def run(self) -> None:
         self._install_signal_handlers()
@@ -1323,15 +1335,19 @@ class Bridge:
 
         try:
             new_config = load_config()
-        except ConfigError as exc:
+            self._apply_runtime_config(new_config)
+        except Exception as exc:
+            # Any failure (bad config, publish error, ...) keeps the config
+            # that is already running.
             _LOG.warning(
-                "Config file reload skipped path=%s error=%s",
+                "Config file reload skipped, keeping the previous config "
+                "path=%s error=%s",
                 self._config_file_path,
                 exc,
+                exc_info=not isinstance(exc, ConfigError),
             )
             return
 
-        self._apply_runtime_config(new_config)
         self._config_file_signature = signature
 
     def _apply_runtime_config(
