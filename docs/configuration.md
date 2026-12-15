@@ -3,6 +3,19 @@
 Runtime configuration is environment-based, with supported device settings
 also persisted in `/config/bridge.json`.
 
+## Upgrade notes
+
+Check the deployment settings before you upgrade. The bridge now rejects
+invalid topic prefixes and unknown log levels at startup.
+
+- Set `MQTT_BASE_TOPIC` to one level, such as `x10`. Remove all slashes.
+  Update command publishers and subscriptions to use the same base.
+- `MQTT_DISCOVERY_PREFIX` can contain multiple levels. Remove leading,
+  trailing and repeated slashes.
+- Neither setting can start with `$` or contain whitespace, NUL, `+` or `#`.
+- Set `LOG_LEVEL` to `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`.
+  The bridge accepts uppercase and lowercase letters.
+
 ## Environment Variables
 
 ```text
