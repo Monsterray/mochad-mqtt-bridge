@@ -113,3 +113,111 @@ def test_command_for_allowed_housecode_still_works():
     bridge._on_mochad_line(usb(True))
     bridge._on_mqtt_command(command("A3", "ON"))
     assert bridge.clients.mochad.sent_lines[-1] == "rf A3 on"
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
+def test_nonfinite_ttl_rejected(monkeypatch, value):
+    monkeypatch.setenv("BRIDGE_COMMAND_QUEUE_TTL_SECONDS", value)
+    with pytest.raises(ConfigError):
+        load_config()
+
+
+@pytest.mark.parametrize("interrupt", ["ttl", "usb"])
+def test_drain_rechecks_deadline_and_readiness_between_attempts(interrupt):
+    from models import DeviceConfig
+
+    lamp = DeviceConfig("D1", "Lamp", command_repeats=5, command_repeat_delay_ms=5000)
+    bridge = make_bridge(minimal_config({"D1": lamp}))
+    with patch("bridge.time.monotonic", return_value=100) as clock:
+        bridge._on_mochad_line(usb(False))
+        for device in ("D1", "D2"):
+            bridge._on_mqtt_command(command(device, "ON"))
+        clock.return_value = 159
+
+        def delay(seconds):
+            if interrupt == "ttl":
+                clock.return_value += seconds
+            else:
+                bridge._merge_mochad_diagnostics(json.loads(usb(False)))
+
+        with patch("bridge.time.sleep", side_effect=delay):
+            bridge._on_mochad_line(usb(True))
+        assert bridge.clients.mochad.sent_lines == ["rf D1 on"]
+        if interrupt == "ttl":
+            assert bridge._queue_status()["expired_device_commands"] == 1
+            state = bridge.state.snapshot()["D2"]
+            assert state.current_state is state.pending_command is None
+        else:
+            assert bridge._queue_status()["queued_device_commands"] == 1
+
+
+def test_offline_actions_preserve_order_and_only_report_actual_writes():
+    from models import DeviceConfig, DeviceType
+
+    chime = DeviceConfig("D1", "Chime", entity_type=DeviceType.CHIME)
+    bridge = make_bridge(minimal_config({"D1": chime}))
+    bridge._on_mochad_line(usb(False))
+    for _ in range(2):
+        bridge._on_mqtt_command(command("D1", "ON"))
+    assert not bridge.clients.mqtt.events
+    bridge._on_mochad_line(usb(True))
+    assert bridge.clients.mochad.sent_lines == ["rf D1 on"] * 2
+    assert len(bridge.clients.mqtt.events) == 2
+    assert all(not payload["confirmed"] for _, payload, _ in bridge.clients.mqtt.events)
+
+
+def test_retry_keeps_deadline_and_expiry_cannot_clear_newer_identical_request():
+    bridge = make_bridge()
+    with patch("bridge.time.monotonic", return_value=100) as clock:
+        bridge._on_mochad_line(usb(False))
+        bridge._on_mqtt_command(command("D1", "ON"))
+        clock.return_value = 150
+        with patch.object(bridge.clients.mochad, "send_line", side_effect=OSError):
+            bridge._on_mochad_line(usb(True))
+        clock.return_value = 161
+        bridge._on_mochad_line(usb(False))
+        bridge._on_mqtt_command(command("D1", "ON"))
+        assert bridge._queue_status()["expired_device_commands"] == 1
+        assert bridge.state.snapshot()["D1"].pending_command.name == "ON"
+        bridge._on_mochad_line(usb(True))
+        assert bridge.clients.mochad.sent_lines == ["rf D1 on"]
+
+
+def test_status_snapshot_during_drain():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    bridge = make_bridge()
+    bridge._on_mochad_line(usb(False))
+    for device in ("D1", "D2"):
+        bridge._on_mqtt_command(command(device, "ON"))
+    entered, release = Event(), Event()
+
+    def blocked_write(line):
+        entered.set()
+        assert release.wait(2)
+
+    with patch.object(bridge.clients.mochad, "send_line", blocked_write), ThreadPoolExecutor() as pool:
+        drain = pool.submit(bridge._on_mochad_line, usb(True))
+        try:
+            assert entered.wait(2)
+            bridge.clients.mqtt.publish_status(bridge._bridge_status_payload())
+            status = bridge.clients.mqtt.status_payloads[-1][0]
+            assert status["queued_device_commands"] == 1
+            assert status["queued_device_command_oldest_age_seconds"] is not None
+        finally:
+            release.set()
+        drain.result(timeout=2)
+    assert bridge._queue_status()["queued_device_command_oldest_age_seconds"] is None
+
+
+def test_relative_commands_do_not_coalesce():
+    from models import DeviceConfig, DeviceType
+
+    lamp = DeviceConfig("D1", "Lamp", entity_type=DeviceType.LIGHT)
+    bridge = make_bridge(minimal_config({"D1": lamp}))
+    bridge._on_mochad_line(usb(False))
+    for payload in ("ON", "DIM", "DIM"):
+        bridge._on_mqtt_command(command("D1", payload))
+    bridge._on_mochad_line(usb(True))
+    assert bridge.clients.mochad.sent_lines == ["rf D1 on", "rf D1 dim", "rf D1 dim"]
