@@ -63,6 +63,7 @@ from version import BRIDGE_NAME, BRIDGE_VERSION
 _LOG = logging.getLogger(__name__)
 
 DEFAULT_HEALTH_FILE = "/config/mqtt-mochad-bridge.health"
+HEALTH_RECORD_VERSION = 1
 
 
 COMMAND_PAYLOADS = {
@@ -206,6 +207,9 @@ class Bridge:
         self._ensure_runtime_config_files()
         self._mochad_diagnostics = MochadDiagnostics()
         self._last_health_request = 0.0
+        self._health_lock = threading.Lock()
+        self._disconnected_since: float | None = None
+        self._last_event_time: float | None = None
         self._discovery_metadata: tuple | None = None
         _LOG.info(
             "Discovery cleanup enabled=%s registry_path=%s",
@@ -1286,6 +1290,7 @@ class Bridge:
     ) -> None:
         line = line.strip("\r\n")
         _LOG.debug("mochad line received raw=%s", line)
+        self._last_event_time = time.time()
 
         if self._handle_mochad_diagnostic_line(line, received):
             return
@@ -1297,21 +1302,71 @@ class Bridge:
         )
         self.execute_actions(self.state.apply(event))
 
+    def _health_record(self, status: str, now: float) -> dict:
+        mqtt_connected = bool(self.clients.mqtt.connected)
+        mochad_connected = bool(self.clients.mochad.connected)
+        if mqtt_connected and mochad_connected:
+            self._disconnected_since = None
+        elif self._disconnected_since is None:
+            self._disconnected_since = now
+
+        diagnostics = self._mochad_diagnostics
+        known = (
+            diagnostics.usb_connected,
+            diagnostics.endpoints_ready,
+            diagnostics.transfers_ready,
+        )
+        usb_ready = None if None in known else all(known)
+        usb_updated = diagnostics.health_updated_monotonic
+        return {
+            "version": HEALTH_RECORD_VERSION,
+            "status": status,
+            "timestamp": round(now, 3),
+            "mqtt_connected": mqtt_connected,
+            "mochad_connected": mochad_connected,
+            "disconnected_since": (
+                None
+                if self._disconnected_since is None
+                else round(self._disconnected_since, 3)
+            ),
+            "usb_ready": usb_ready,
+            "usb_health_age_seconds": (
+                None
+                if usb_updated is None
+                else round(time.monotonic() - usb_updated, 1)
+            ),
+            "last_event_timestamp": self._last_event_time,
+            "dropped_mqtt_publishes": self._dropped_mqtt_publish_total(),
+            "dropped_device_commands": self._dropped_device_commands,
+            "expired_device_commands": self._expired_device_commands,
+        }
+
     def _write_health(
         self,
         status: str,
     ) -> None:
-        try:
-            self._health_file.write_text(
-                f"{status} {time.time():.3f}\n",
-                encoding="utf-8",
+        """Write the health record. One writer at a time; replace is atomic."""
+        with self._health_lock:
+            temp = self._health_file.with_name(
+                f".{self._health_file.name}.tmp"
             )
-        except OSError as exc:
-            _LOG.warning(
-                "Could not write bridge health file path=%s error=%s",
-                self._health_file,
-                exc,
-            )
+            try:
+                record = self._health_record(status, time.time())
+                temp.write_text(
+                    json.dumps(record, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                )
+                os.replace(temp, self._health_file)
+            except OSError as exc:
+                _LOG.warning(
+                    "Could not write bridge health file path=%s error=%s",
+                    self._health_file,
+                    exc,
+                )
+                try:
+                    temp.unlink()
+                except OSError:
+                    pass
 
     def _check_config_file_reload(
         self,

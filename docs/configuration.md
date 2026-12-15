@@ -32,6 +32,8 @@ BRIDGE_CONFIG_FILE
 BRIDGE_CONFIG_RELOAD_INTERVAL_SECONDS
 BRIDGE_COMMAND_QUEUE_TTL_SECONDS
 BRIDGE_HEALTH_MAX_AGE_SECONDS
+BRIDGE_HEALTH_DISCONNECT_GRACE_SECONDS
+BRIDGE_HEALTH_REQUIRE_CONNECTED
 DISCOVERY_CLEANUP
 DISCOVERY_REGISTRY_PATH
 ENABLE_MAINTENANCE_BUTTONS
@@ -42,6 +44,20 @@ X10_HOUSECODES
 LOG_LEVEL
 BRIDGE_DEBUG_WIRE
 ```
+
+### Container health check
+
+The bridge writes a JSON health record (`BRIDGE_HEALTH_FILE`) with a temporary
+file and an atomic rename. It holds `status`, `timestamp`, `mqtt_connected`,
+`mochad_connected`, `disconnected_since`, `usb_ready`, `usb_health_age_seconds`,
+`last_event_timestamp`, and the dropped-publish and dropped-command counts.
+
+`healthcheck.py` fails when the record is missing, stopped, or older than
+`BRIDGE_HEALTH_MAX_AGE_SECONDS` (default 30). It also fails when MQTT or mochad
+has been down longer than `BRIDGE_HEALTH_DISCONNECT_GRACE_SECONDS` (default
+120). Set `BRIDGE_HEALTH_REQUIRE_CONNECTED=false` to check liveness only. The
+older `<status> <timestamp>` file format is still read and counts as liveness
+only.
 
 These values correspond to the runtime parser in `config.py`; use
 [`.env.example`](../.env.example) as the deployment template.
