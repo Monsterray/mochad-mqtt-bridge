@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -220,7 +221,7 @@ def _get_float(
             f"{name} must be a number. Got '{value}'."
         ) from exc
 
-    if parsed <= 0:
+    if not math.isfinite(parsed) or parsed <= 0:
         raise ConfigError(
             f"{name} must be greater than zero. Got '{value}'."
         )

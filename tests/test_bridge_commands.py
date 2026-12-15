@@ -421,7 +421,7 @@ class DeviceCommandRoutingTests(unittest.TestCase):
         )
 
         self.assertEqual(mochad.sent_lines, [])
-        self.assertEqual(mqtt.states[-1][0], "A1")
+        self.assertEqual(mqtt.states, [])
         self.assertEqual(
             bridge._bridge_status_payload()["queued_device_commands"],
             1,
@@ -433,6 +433,7 @@ class DeviceCommandRoutingTests(unittest.TestCase):
         )
 
         self.assertEqual(mochad.sent_lines, ["rf A1 on"])
+        self.assertEqual(mqtt.states[-1][0], "A1")
         self.assertEqual(
             bridge._bridge_status_payload()["queued_device_commands"],
             0,

@@ -46,7 +46,7 @@ def test_optimistic_state_is_assumed_and_keeps_legacy_state_api():
     manager = StateManager([DeviceConfig("A1", "Lamp")])
 
     with patch.object(StateManager, "_now", return_value=NOW):
-        actions = manager.optimistic_update("A1", Command.ON)
+        actions = manager.command_sent(manager.request_command("A1", Command.ON, 0)[-1])
 
     state = manager.snapshot()["A1"]
     attributes = next(
@@ -68,7 +68,7 @@ def test_optimistic_state_is_assumed_and_keeps_legacy_state_api():
 def test_received_duplicate_upgrades_assumed_state_to_reported():
     manager = StateManager([DeviceConfig("A1", "Lamp")])
     with patch.object(StateManager, "_now", return_value=NOW - timedelta(seconds=1)):
-        manager.optimistic_update("A1", Command.ON)
+        manager.command_sent(manager.request_command("A1", Command.ON, 0)[-1])
 
     actions = manager.apply(_device_event(Direction.RX))
     state = manager.snapshot()["A1"]
@@ -147,7 +147,7 @@ def test_staleness_preserves_historical_evidence():
         stale_after=timedelta(seconds=1),
     )
     with patch.object(StateManager, "_now", return_value=NOW):
-        manager.optimistic_update("A1", Command.ON)
+        manager.command_sent(manager.request_command("A1", Command.ON, 0)[-1])
     with patch.object(
         StateManager,
         "_now",
@@ -216,8 +216,8 @@ def test_sc546a_remains_action_only_without_retained_state_or_attributes():
     manager = StateManager([chime])
 
     actions = (
-        manager.optimistic_update("A2", Command.ON)
-        + manager.optimistic_update("A2", Command.ON)
+        manager.request_command("A2", Command.ON, 0)
+        + manager.request_command("A2", Command.ON, 0)
     )
 
     assert sum(

@@ -215,9 +215,8 @@ class Bridge:
         self._running = False
         self._stopping = False
         self._dropped_mqtt_publishes = 0
-        self._queued_device_commands: deque[
-            tuple[SendDeviceCommandAction, float]
-        ] = deque()
+        self._drain_lock = threading.RLock()
+        self._queued_device_commands: deque[SendDeviceCommandAction] = deque()
         self._dropped_device_commands = 0
         self._expired_device_commands = 0
         self._coalesced_device_commands = 0
@@ -512,15 +511,7 @@ class Bridge:
             return
 
         if isinstance(action, SendDeviceCommandAction):
-            queue_reason = self._device_command_queue_reason()
-            if queue_reason is not None:
-                self._queue_device_command(
-                    action,
-                    reason=queue_reason,
-                )
-                return
-
-            self._send_device_command(action)
+            self._queue_device_command(action)
             return
 
         if isinstance(action, RequestStatusAction):
@@ -592,6 +583,10 @@ class Bridge:
         )
 
         for attempt in range(1, repeats + 1):
+            if attempt > 1 and (
+                self._expired(action) or self._device_command_queue_reason()
+            ):
+                return
             _LOG.debug(
                 "Executing SendDeviceCommandAction address=%s command=%s attempt=%d repeats=%d",
                 action.address,
@@ -599,7 +594,15 @@ class Bridge:
                 attempt,
                 repeats,
             )
-            self.clients.mochad.send_line(line)
+            try:
+                self.clients.mochad.send_line(line)
+            except (ConnectionError, OSError):
+                if attempt == 1:
+                    raise
+                _LOG.warning("Stopping repeats after failed write for %s", action.address)
+                return
+            if attempt == 1:
+                self.execute_actions(self.state.command_sent(action))
 
             if attempt < repeats and delay_seconds > 0:
                 time.sleep(delay_seconds)
@@ -623,87 +626,51 @@ class Bridge:
 
         return None
 
-    def _queue_device_command(
-        self,
-        action: SendDeviceCommandAction,
-        reason: str,
-    ) -> None:
-        self._expire_queued_device_commands()
+    def _expired(self, action: SendDeviceCommandAction) -> bool:
+        return time.monotonic() - action.received_at >= self.config.command_queue_ttl_seconds
 
-        # Keep only the newest command per address. An older ON must not
-        # replay after a newer OFF.
-        kept = deque(
-            entry
-            for entry in self._queued_device_commands
-            if entry[0].address != action.address
-        )
-        coalesced = len(self._queued_device_commands) - len(kept)
-        if coalesced:
-            self._coalesced_device_commands += coalesced
-            _LOG.info(
-                "Coalesced queued device commands address=%s replaced=%d newest=%s",
-                action.address,
-                coalesced,
-                action.command.name,
+    def _queue_device_command(self, action: SendDeviceCommandAction) -> None:
+        # Serialize writers through the drain. Status readers only take the
+        # short devices lock, never waiting on a socket or a repeat delay.
+        with self._drain_lock:
+            self._expire_queued_device_commands()
+            with self._devices_lock:
+                pending = self._queued_device_commands
+                if action.stateful and action.command in REPEATABLE_COMMANDS:
+                    for older in tuple(pending):
+                        if (older.address == action.address and older.stateful
+                                and older.command in REPEATABLE_COMMANDS):
+                            pending.remove(older)
+                            self._coalesced_device_commands += 1
+                            self.state.command_discarded(older)
+                if len(pending) >= MAX_QUEUED_DEVICE_COMMANDS:
+                    dropped = pending.popleft()
+                    self._dropped_device_commands += 1
+                    self.state.command_discarded(dropped)
+                    _LOG.warning("Dropped oldest queued command for %s", dropped.address)
+                pending.append(action)
+            self._flush_queued_device_commands()
+            if pending and self.clients.mqtt.connected:
+                self.clients.mqtt.publish_status(self._bridge_status_payload(), retain=True)
+
+    def _expire_queued_device_commands(self) -> None:
+        pending = self._queued_device_commands
+        while pending and self._expired(pending[0]):
+            with self._devices_lock:
+                action = pending.popleft()
+                self._expired_device_commands += 1
+            self.state.command_discarded(action)
+            message = (
+                f"Queued command {action.command.name} for {action.address} "
+                f"expired after {time.monotonic() - action.received_at:.1f}s and was not sent"
             )
-        self._queued_device_commands = kept
-
-        if len(self._queued_device_commands) >= MAX_QUEUED_DEVICE_COMMANDS:
-            dropped, _ = self._queued_device_commands.popleft()
-            self._dropped_device_commands += 1
-            _LOG.warning(
-                "Dropping oldest queued device command address=%s command=%s dropped=%d",
-                dropped.address,
-                dropped.command.name,
-                self._dropped_device_commands,
-            )
-
-        self._queued_device_commands.append((action, time.monotonic()))
-        _LOG.warning(
-            "Queued device command until mochad USB is ready address=%s command=%s reason=%s queued=%d",
-            action.address,
-            action.command.name,
-            reason,
-            len(self._queued_device_commands),
-        )
-
-        if self.clients.mqtt.connected:
-            self.clients.mqtt.publish_status(
-                self._bridge_status_payload(),
-                retain=True,
-            )
-
-    def _expire_queued_device_commands(self) -> int:
-        ttl = self.config.command_queue_ttl_seconds
-        now = time.monotonic()
-        expired = 0
-
-        while (
-            self._queued_device_commands
-            and now - self._queued_device_commands[0][1] > ttl
-        ):
-            action, queued_at = self._queued_device_commands.popleft()
-            expired += 1
-            self._expired_device_commands += 1
-            age = now - queued_at
-            _LOG.warning(
-                "Dropped expired queued device command address=%s command=%s age=%.1fs ttl=%.1fs expired=%d",
-                action.address,
-                action.command.name,
-                age,
-                ttl,
-                self._expired_device_commands,
-            )
+            _LOG.warning(message)
             if self.clients.mqtt.connected:
                 self.clients.mqtt.publish_bridge_response(
                     {
                         "command": None,
                         "success": False,
-                        "message": (
-                            f"Queued command {action.command.name} for "
-                            f"{action.address} expired after {age:.0f}s "
-                            f"(ttl {ttl:.0f}s) and was not sent"
-                        ),
+                        "message": message,
                         "address": action.address,
                         "device_command": action.command.name,
                         "timestamp": time.time(),
@@ -711,52 +678,35 @@ class Bridge:
                     retain=False,
                 )
 
-        return expired
-
     def _flush_queued_device_commands(self) -> None:
-        expired = self._expire_queued_device_commands()
-        if not self._queued_device_commands:
-            if expired and self.clients.mqtt.connected:
-                self.clients.mqtt.publish_status(
-                    self._bridge_status_payload(),
-                    retain=True,
-                )
-            return
+        with self._drain_lock:
+            pending = self._queued_device_commands
+            while pending:
+                self._expire_queued_device_commands()
+                if not pending or self._device_command_queue_reason():
+                    return
+                with self._devices_lock:
+                    action = pending.popleft()
+                try:
+                    self._send_device_command(action)
+                except (ConnectionError, OSError) as exc:
+                    with self._devices_lock:
+                        pending.appendleft(action)
+                    _LOG.warning("Paused command flush for %s: %s", action.address, exc)
+                    return
 
-        queue_reason = self._device_command_queue_reason()
-        if queue_reason is not None:
-            _LOG.info(
-                "Device command queue still waiting reason=%s queued=%d",
-                queue_reason,
-                len(self._queued_device_commands),
-            )
-            return
-
-        _LOG.info(
-            "Flushing queued device commands queued=%d",
-            len(self._queued_device_commands),
-        )
-
-        while self._queued_device_commands:
-            action, queued_at = self._queued_device_commands.popleft()
-            try:
-                self._send_device_command(action)
-            except (ConnectionError, OSError) as exc:
-                self._queued_device_commands.appendleft((action, queued_at))
-                _LOG.warning(
-                    "Paused queued device command flush address=%s command=%s error=%s queued=%d",
-                    action.address,
-                    action.command.name,
-                    exc,
-                    len(self._queued_device_commands),
-                )
-                return
-
-        if self.clients.mqtt.connected:
-            self.clients.mqtt.publish_status(
-                self._bridge_status_payload(),
-                retain=True,
-            )
+    def _queue_status(self) -> dict:
+        with self._devices_lock:
+            pending = getattr(self, "_queued_device_commands", ())
+            return {
+                "queued_device_commands": len(pending),
+                "dropped_device_commands": getattr(self, "_dropped_device_commands", 0),
+                "expired_device_commands": getattr(self, "_expired_device_commands", 0),
+                "coalesced_device_commands": getattr(self, "_coalesced_device_commands", 0),
+                "queued_device_command_oldest_age_seconds": (
+                    round(time.monotonic() - pending[0].received_at, 1) if pending else None
+                ),
+            }
 
     def _wire_callbacks(self) -> None:
         _LOG.info("Wiring bridge callbacks")
@@ -885,9 +835,10 @@ class Bridge:
             return
 
         self.execute_actions(
-            self.state.optimistic_update(
+            self.state.request_command(
                 address,
                 command,
+                time.monotonic(),
             )
         )
 
@@ -1734,33 +1685,7 @@ class Bridge:
                 "_dropped_mqtt_publishes",
                 0,
             ),
-            "queued_device_commands": len(
-                getattr(self, "_queued_device_commands", ())
-            ),
-            "dropped_device_commands": getattr(
-                self,
-                "_dropped_device_commands",
-                0,
-            ),
-            "expired_device_commands": getattr(
-                self,
-                "_expired_device_commands",
-                0,
-            ),
-            "coalesced_device_commands": getattr(
-                self,
-                "_coalesced_device_commands",
-                0,
-            ),
-            "queued_device_command_oldest_age_seconds": (
-                round(
-                    time.monotonic()
-                    - self._queued_device_commands[0][1],
-                    1,
-                )
-                if getattr(self, "_queued_device_commands", None)
-                else None
-            ),
+            **self._queue_status(),
             "mqtt": self._mqtt_status_payload(),
             "mochad": self._mochad_diagnostics_payload(),
             "device_profiles": {

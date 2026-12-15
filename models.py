@@ -323,6 +323,8 @@ class DeviceState:
 
     pending_command: Command | None = None
 
+    pending_request: SendDeviceCommandAction | None = None
+
     discovered: bool = False
 
     available: bool = False
@@ -695,6 +697,10 @@ class SendDeviceCommandAction(BridgeAction):
     address: str
 
     command: Command
+
+    received_at: float
+
+    stateful: bool
 
 
 @dataclass(slots=True, frozen=True)
