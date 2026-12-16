@@ -1088,7 +1088,51 @@ def load_config() -> Config:
         ),
     )
 
+    _validate_config(config)
     return config
+
+
+VALID_LOG_LEVELS = ("CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG")
+
+
+def _validate_port(name: str, value: int) -> None:
+    if not 1 <= value <= 65535:
+        raise ConfigError(f"{name} must be between 1 and 65535, got {value}.")
+
+
+def _validate_topic_prefix(name: str, value: str) -> None:
+    if not value or not value.strip():
+        raise ConfigError(f"{name} must not be empty.")
+    if "+" in value or "#" in value:
+        raise ConfigError(
+            f"{name} must not contain MQTT wildcards (+ or #): {value!r}."
+        )
+    if value.startswith("/") or value.endswith("/"):
+        raise ConfigError(
+            f"{name} must not start or end with a slash: {value!r}."
+        )
+    if value.startswith("$"):
+        raise ConfigError(
+            f"{name} must not start with $ (reserved for the broker): {value!r}."
+        )
+    if "//" in value or any(ch.isspace() or ch == "\0" for ch in value):
+        raise ConfigError(
+            f"{name} must not contain empty levels, spaces or NUL: {value!r}."
+        )
+
+
+def _validate_config(config: Config) -> None:
+    _validate_port("MOCHAD_PORT", config.mochad_port)
+    _validate_port("MQTT_PORT", config.mqtt_port)
+    _validate_topic_prefix("MQTT_BASE_TOPIC", config.mqtt_base_topic)
+    if "/" in config.mqtt_base_topic:
+        raise ConfigError("MQTT_BASE_TOPIC must contain exactly one topic level.")
+    _validate_topic_prefix("MQTT_DISCOVERY_PREFIX", config.mqtt_discovery_prefix)
+    if config.log_level.strip().upper() not in VALID_LOG_LEVELS:
+        raise ConfigError(
+            f"LOG_LEVEL must be one of {', '.join(VALID_LOG_LEVELS)}, "
+            f"got {config.log_level!r}."
+        )
 
 
 ###############################################################################
