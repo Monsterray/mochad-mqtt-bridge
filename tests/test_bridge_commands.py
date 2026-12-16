@@ -85,7 +85,7 @@ class FakeMochadClient:
     def set_disconnect_callback(self, callback):
         self.disconnect_callback = callback
 
-    def send_line(self, line):
+    def send_line(self, line, *, expect_reply=False):
         self.sent_lines.append(line)
 
     def start(self):
@@ -421,7 +421,7 @@ class DeviceCommandRoutingTests(unittest.TestCase):
         )
 
         self.assertEqual(mochad.sent_lines, [])
-        self.assertEqual(mqtt.states[-1][0], "A1")
+        self.assertEqual(mqtt.states, [])
         self.assertEqual(
             bridge._bridge_status_payload()["queued_device_commands"],
             1,
@@ -433,6 +433,7 @@ class DeviceCommandRoutingTests(unittest.TestCase):
         )
 
         self.assertEqual(mochad.sent_lines, ["rf A1 on"])
+        self.assertEqual(mqtt.states[-1][0], "A1")
         self.assertEqual(
             bridge._bridge_status_payload()["queued_device_commands"],
             0,
@@ -639,7 +640,7 @@ class BridgeShutdownTests(unittest.TestCase):
 
         with self.assertLogs("bridge", level="INFO") as logs:
             bridge._on_mochad_disconnected()
-            bridge._on_mqtt_disconnected(reason_code=128)
+            bridge._on_mqtt_disconnected(reason_code=135)
 
         output = " ".join(logs.output)
         self.assertIn("mochad connection closed during bridge shutdown", output)

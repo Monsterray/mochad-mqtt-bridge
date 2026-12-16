@@ -171,6 +171,8 @@ class MqttClient:
         self._connect_callback: ConnectionCallback | None = None
         self._disconnect_callback: DisconnectCallback | None = None
         self._connected = False
+        # Publishes paho refused (non-zero rc); the bridge adds this to its drop count.
+        self.publish_failures = 0
         self._disconnect_requested = False
 
         self._configure_client()
@@ -272,7 +274,7 @@ class MqttClient:
         retain: bool = False,
         qos: int = 0,
         wait: bool = False,
-    ) -> None:
+    ) -> bool:
         serialized = self._serialize_payload(payload)
 
         if self.debug_wire:
@@ -291,6 +293,17 @@ class MqttClient:
             retain=retain,
         )
 
+        rc = getattr(result, "rc", 0)
+        if isinstance(rc, int) and rc != 0:
+            self.publish_failures += 1
+            _LOG.warning(
+                "MQTT publish rejected topic=%s rc=%s failures=%d",
+                topic,
+                rc,
+                self.publish_failures,
+            )
+            return False
+
         if wait:
             wait_for_publish = getattr(result, "wait_for_publish", None)
             if callable(wait_for_publish):
@@ -302,7 +315,7 @@ class MqttClient:
                         topic,
                         exc,
                     )
-                    return
+                    return False
 
                 is_published = getattr(result, "is_published", None)
                 if callable(is_published) and not is_published():
@@ -311,12 +324,14 @@ class MqttClient:
                         topic,
                         PUBLISH_WAIT_TIMEOUT_SECONDS,
                     )
+                    return False
+        return True
 
     def publish_discovery(
         self,
         message: DiscoveryMessage,
-    ) -> None:
-        self.publish(
+    ) -> bool:
+        return self.publish(
             message.topic,
             message.payload,
             retain=message.retain,
@@ -458,6 +473,24 @@ class MqttClient:
         flags,
         *args,
     ) -> None:
+        reason_code = args[0] if args else None
+        if self._reason_is_failure(reason_code):
+            self._connected = False
+            _LOG.error(
+                "MQTT connection refused reason=%s code=%s",
+                self._reason_code_label(reason_code),
+                self._reason_code_as_int(reason_code),
+            )
+            if self._is_authorization_failure(
+                reason_code,
+                self._reason_code_label(reason_code),
+            ):
+                _LOG.error(
+                    "MQTT authorization failed; check MQTT_USERNAME, "
+                    "MQTT_PASSWORD, and broker ACLs."
+                )
+            return
+
         self._connected = True
         self.subscribe_commands()
 
@@ -487,14 +520,16 @@ class MqttClient:
         reason_number = self._reason_code_as_int(reason_code)
 
         _LOG.warning(
-            "MQTT disconnected reason=%s",
+            "MQTT disconnected reason=%s code=%s",
             reason_label,
+            reason_number,
         )
 
         if self._is_authorization_failure(reason_code, reason_label):
             _LOG.error(
-                "MQTT authorization failed; check MQTT_USERNAME, "
-                "MQTT_PASSWORD, and broker ACLs."
+                "MQTT authorization failed code=%s; check MQTT_USERNAME, "
+                "MQTT_PASSWORD, and broker ACLs.",
+                reason_number,
             )
 
         if self._disconnect_callback:
@@ -691,6 +726,18 @@ class MqttClient:
         return str(reason_code)
 
     @classmethod
+    def _reason_is_failure(cls, reason_code) -> bool:
+        if reason_code is None:
+            return False
+
+        flag = getattr(reason_code, "is_failure", None)
+        if flag is not None:
+            return bool(flag() if callable(flag) else flag)
+
+        number = cls._reason_code_as_int(reason_code)
+        return number is not None and number != 0
+
+    @classmethod
     def _is_authorization_failure(
         cls,
         reason_code,
@@ -699,7 +746,7 @@ class MqttClient:
         normalized = reason_label.strip().lower().replace("_", " ")
 
         return (
-            cls._reason_code_as_int(reason_code) == 128
+            cls._reason_code_as_int(reason_code) in (134, 135)
             or "not authorised" in normalized
             or "not authorized" in normalized
             or "bad user name or password" in normalized

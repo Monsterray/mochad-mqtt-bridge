@@ -655,9 +655,11 @@ class Sc546aBehaviorTests(unittest.TestCase):
         )
         state = StateManager([device])
 
-        first = state.optimistic_update("A2", Command.ON)
-        second = state.optimistic_update("A2", Command.ON)
+        first = state.request_command("A2", Command.ON, 0)
+        second = state.request_command("A2", Command.ON, 0)
         actions = first + second
+        self.assertFalse(any(isinstance(a, PublishCommandEventAction) for a in actions))
+        actions += state.command_sent(first[-1]) + state.command_sent(second[-1])
 
         self.assertEqual(
             sum(isinstance(action, SendDeviceCommandAction) for action in actions),
