@@ -59,7 +59,3 @@ ENCODE_COMMAND_MAP = {
 	Command.DIM: "dim",
 	Command.BRIGHT: "bright",
 }
-
-RFSEC_COMMAND_MAP = {}
-
-RFCAM_COMMAND_MAP = {}

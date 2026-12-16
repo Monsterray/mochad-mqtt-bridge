@@ -156,52 +156,6 @@ STRICT_HOUSE_STATUS_RE = re.compile(
     re.VERBOSE | re.IGNORECASE,
 )
 
-###############################################################################
-# Security
-###############################################################################
-
-RFSEC_RE = re.compile(
-    rf"""
-    ^
-    {TIMESTAMP}
-    \s+
-    (?P<direction>Tx|Rx)
-    \s+
-    RFSEC
-    \s+
-    Addr:
-    \s+
-    (?P<address>[0-9A-F:]+)
-    \s+
-    Func:
-    \s+
-    (?P<command>.+)
-    $
-    """,
-    re.VERBOSE | re.IGNORECASE,
-)
-
-###############################################################################
-# Cameras
-###############################################################################
-
-RFCAM_RE = re.compile(
-    rf"""
-    ^
-    {TIMESTAMP}
-    \s+
-    (?P<direction>Tx|Rx)
-    \s+
-    RFCAM
-    \s+
-    (?P<house>[A-P])
-    \s+
-    (?P<command>[A-Z0-9_]+)
-    $
-    """,
-    re.VERBOSE | re.IGNORECASE,
-)
-
 IGNORED_RF_RE = re.compile(
     rf"^(?:{TIMESTAMP}\s+(?:Tx|Rx)\s+(?:RFCAM|RFSEC)\b|Unknown RF\b)",
     re.IGNORECASE,
