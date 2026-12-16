@@ -228,3 +228,8 @@ logs separately before rotation removes them.
 
 Set `BRIDGE_DEBUG_WIRE=true` to log mochad TCP reads and MQTT sends. Passwords,
 private keys, and secret contents are never logged.
+
+The `tools/ha_mqtt_discovery_cleanup.py` maintenance tool also reads
+`MQTT_PASSWORD_FILE` and the same `MQTT_TLS_*` settings. Use a secret file
+instead of `--password`; command-line passwords can appear in process lists.
+The tool rejects conflicting password settings and invalid TLS configuration.
