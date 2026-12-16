@@ -398,6 +398,11 @@ class HouseEvent(BridgeEvent):
     house: str
 
 @dataclass(slots=True, frozen=True)
+class IgnoredRfEvent:
+    raw: str
+
+
+@dataclass(slots=True, frozen=True)
 class UnknownEvent:
 
     timestamp: datetime

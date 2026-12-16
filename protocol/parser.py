@@ -10,13 +10,14 @@ from datetime import datetime, timezone
 from models import (
     DeviceEvent,
     HouseEvent,
+    IgnoredRfEvent,
     StatusSnapshot,
     Transport,
     UnknownEvent,
 )
 
 from .mappings import COMMAND_MAP, DIRECTION_MAP, TRANSPORT_MAP
-from .regex import DEVICE_EVENT_RE, HOUSE_EVENT_RE
+from .regex import DEVICE_EVENT_RE, HOUSE_EVENT_RE, IGNORED_RF_RE
 from .status import StatusParser
 from .validation import normalize_address, normalize_house, normalize_token
 
@@ -42,7 +43,7 @@ class ProtocolParser:
     def parse_line(
         self,
         line: str,
-    ) -> DeviceEvent | HouseEvent | StatusSnapshot | UnknownEvent | None:
+    ) -> DeviceEvent | HouseEvent | StatusSnapshot | UnknownEvent | IgnoredRfEvent | None:
         line = line.strip()
 
         if not line:
@@ -98,6 +99,9 @@ class ProtocolParser:
                 ),
                 house=normalize_house(match.group("house")),
             )
+
+        if IGNORED_RF_RE.match(line):
+            return IgnoredRfEvent(raw=line)
 
         return UnknownEvent(
             timestamp=datetime.now(timezone.utc),

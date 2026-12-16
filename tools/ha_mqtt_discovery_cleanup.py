@@ -17,7 +17,12 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from config import ConfigError, _get_secret, _load_mqtt_tls_config
+from mqtt_tls import MqttTlsError, build_mqtt_ssl_context
 
 BRIDGE_DEVICE_IDENTIFIER = "mqtt_mochad_bridge"
 BRIDGE_UNIQUE_ID_PREFIX = "mqtt_mochad_bridge_"
@@ -205,6 +210,7 @@ class DiscoveryCleanupClient:
         match_topic: str | None,
         wait_seconds: float,
         apply: bool,
+        tls_context=None,
     ) -> None:
         self.host = host
         self.port = port
@@ -214,11 +220,15 @@ class DiscoveryCleanupClient:
         self.match_topic = match_topic
         self.wait_seconds = wait_seconds
         self.apply = apply
+        self.tls_context = tls_context
         self._connected = threading.Event()
         self._configs: dict[str, DiscoveryConfig] = {}
 
     def run(self) -> int:
         client = self._make_client()
+
+        if self.tls_context is not None:
+            client.tls_set_context(self.tls_context)
 
         if self.username:
             client.username_pw_set(self.username, self.password)
@@ -359,7 +369,7 @@ def parse_args() -> argparse.Namespace:
         default=int(os.getenv("MQTT_PORT", "1883")),
     )
     parser.add_argument("--username", default=os.getenv("MQTT_USERNAME"))
-    parser.add_argument("--password", default=os.getenv("MQTT_PASSWORD"))
+    parser.add_argument("--password", help="Insecure: visible in process arguments; prefer MQTT_PASSWORD_FILE.")
     parser.add_argument(
         "--prefix",
         default=os.getenv("MQTT_DISCOVERY_PREFIX", "homeassistant"),
@@ -394,15 +404,27 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    try:
+        password = _get_secret("MQTT_PASSWORD", "MQTT_PASSWORD_FILE")
+        if args.password is not None:
+            print("WARNING --password can be visible to other users; use MQTT_PASSWORD_FILE", file=sys.stderr)
+            if os.getenv("MQTT_PASSWORD_FILE"):
+                raise ConfigError("Set only one of --password or MQTT_PASSWORD_FILE.")
+            password = args.password
+        tls_context = build_mqtt_ssl_context(_load_mqtt_tls_config())
+    except (ConfigError, MqttTlsError) as exc:
+        print(f"FAIL {exc}", file=sys.stderr)
+        return 1
     client = DiscoveryCleanupClient(
         host=args.host,
         port=args.port,
         username=args.username,
-        password=args.password,
+        password=password,
         discovery_prefix=args.prefix,
         match_topic=args.match_topic,
         wait_seconds=args.wait,
         apply=args.apply,
+        tls_context=tls_context,
     )
     return client.run()
 

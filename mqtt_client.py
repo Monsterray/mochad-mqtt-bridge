@@ -283,7 +283,7 @@ class MqttClient:
                 topic,
                 retain,
                 qos,
-                serialized,
+                repr(serialized)[:64],
             )
 
         result = self._client.publish(
@@ -552,6 +552,10 @@ class MqttClient:
             len(message.payload),
         )
 
+        if len(message.payload) > 256:
+            _LOG.warning("Ignoring oversized MQTT command payload (%d bytes) on %s", len(message.payload), message.topic)
+            return
+
         payload = message.payload.decode(
             "utf-8",
             errors="replace",
@@ -561,7 +565,7 @@ class MqttClient:
             _LOG.info(
                 "MQTT message received topic=%s payload=%s",
                 message.topic,
-                payload,
+                repr(payload)[:64],
             )
 
         if self._handle_bridge_command_message(message.topic, payload):
@@ -591,7 +595,7 @@ class MqttClient:
         _LOG.debug(
             "MQTT command message parsed device=%s payload=%s topic=%s",
             device,
-            payload,
+            repr(payload)[:64],
             topic,
         )
 
@@ -627,7 +631,7 @@ class MqttClient:
 
         _LOG.debug(
             "MQTT bridge command message routed payload=%s topic=%s",
-            payload,
+            repr(payload)[:64],
             topic,
         )
 

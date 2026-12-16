@@ -201,3 +201,8 @@ RFCAM_RE = re.compile(
     """,
     re.VERBOSE | re.IGNORECASE,
 )
+
+IGNORED_RF_RE = re.compile(
+    rf"^(?:{TIMESTAMP}\s+(?:Tx|Rx)\s+(?:RFCAM|RFSEC)\b|Unknown RF\b)",
+    re.IGNORECASE,
+)

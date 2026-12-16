@@ -38,6 +38,7 @@ from models import (
     DeviceConfig,
     DiscoveryMessage,
     LogUnknownEventAction,
+    IgnoredRfEvent,
     MochadDiagnostics,
     PhysicalConfirmation,
     PublishAttributesAction,
@@ -151,6 +152,9 @@ class Bridge:
                 self._config_file_path,
                 config.config_reload_interval_seconds,
             )
+        self._ignored_rf_count = 0
+        self._unknown_log_last = None
+        self._unknown_log_suppressed = 0
         self.parser = parser or ProtocolParser()
         _LOG.info("Protocol parser ready")
         self.state = state or StateManager(
@@ -689,10 +693,14 @@ class Bridge:
             return
 
         if isinstance(action, LogUnknownEventAction):
-            _LOG.warning(
-                "Unknown mochad packet: %s",
-                action.event.raw,
-            )
+            now = time.monotonic()
+            if self._unknown_log_last is None or now - self._unknown_log_last >= 300:
+                _LOG.warning("Unknown mochad packet: %r (suppressed=%d)",
+                             action.event.raw, self._unknown_log_suppressed)
+                self._unknown_log_last = now
+                self._unknown_log_suppressed = 0
+            else:
+                self._unknown_log_suppressed += 1
             return
 
         raise TypeError(
@@ -965,20 +973,20 @@ class Bridge:
         _LOG.info(
             "MQTT command received device=%s payload=%s topic=%s",
             message.device,
-            message.payload,
+            repr(message.payload)[:64],
             message.topic,
         )
         command = self._parse_command_payload(message.payload)
         _LOG.debug(
             "MQTT payload parsed payload=%s command=%s",
-            message.payload,
+            repr(message.payload)[:64],
             command.name if command is not None else None,
         )
 
         if command is None:
             _LOG.warning(
-                "Ignoring unsupported MQTT command payload %r on %s",
-                message.payload,
+                "Ignoring unsupported MQTT command payload %s on %s",
+                repr(message.payload)[:64],
                 message.topic,
             )
             return
@@ -1053,20 +1061,20 @@ class Bridge:
     ) -> None:
         _LOG.info(
             "MQTT bridge command received payload=%s topic=%s",
-            message.payload,
+            repr(message.payload)[:64],
             message.topic,
         )
         command = self._parse_bridge_command_payload(message.payload)
         _LOG.debug(
             "MQTT bridge payload parsed payload=%s command=%s",
-            message.payload,
+            repr(message.payload)[:64],
             command.name if command is not None else None,
         )
 
         if command is None:
             warning = (
                 f"Ignoring unsupported MQTT bridge command payload "
-                f"{message.payload!r} on {message.topic}"
+                f"{repr(message.payload)[:64]} on {message.topic}"
             )
             _LOG.warning(warning)
             self.execute_action(
@@ -1306,6 +1314,10 @@ class Bridge:
             "mochad line parsed event_type=%s",
             type(event).__name__ if event is not None else "None",
         )
+        if isinstance(event, IgnoredRfEvent):
+            self._ignored_rf_count += 1
+            _LOG.debug("Ignoring RF packet count=%d: %r", self._ignored_rf_count, event.raw)
+            return
         self.execute_actions(self.state.apply(event))
 
     def _health_record(self, status: str, now: float) -> dict:
