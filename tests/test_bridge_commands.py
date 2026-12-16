@@ -85,7 +85,7 @@ class FakeMochadClient:
     def set_disconnect_callback(self, callback):
         self.disconnect_callback = callback
 
-    def send_line(self, line):
+    def send_line(self, line, *, expect_reply=False):
         self.sent_lines.append(line)
 
     def start(self):

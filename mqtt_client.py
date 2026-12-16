@@ -171,6 +171,8 @@ class MqttClient:
         self._connect_callback: ConnectionCallback | None = None
         self._disconnect_callback: DisconnectCallback | None = None
         self._connected = False
+        # Publishes paho refused (non-zero rc); the bridge adds this to its drop count.
+        self.publish_failures = 0
         self._disconnect_requested = False
 
         self._configure_client()
@@ -272,7 +274,7 @@ class MqttClient:
         retain: bool = False,
         qos: int = 0,
         wait: bool = False,
-    ) -> None:
+    ) -> bool:
         serialized = self._serialize_payload(payload)
 
         if self.debug_wire:
@@ -291,6 +293,17 @@ class MqttClient:
             retain=retain,
         )
 
+        rc = getattr(result, "rc", 0)
+        if isinstance(rc, int) and rc != 0:
+            self.publish_failures += 1
+            _LOG.warning(
+                "MQTT publish rejected topic=%s rc=%s failures=%d",
+                topic,
+                rc,
+                self.publish_failures,
+            )
+            return False
+
         if wait:
             wait_for_publish = getattr(result, "wait_for_publish", None)
             if callable(wait_for_publish):
@@ -302,7 +315,7 @@ class MqttClient:
                         topic,
                         exc,
                     )
-                    return
+                    return False
 
                 is_published = getattr(result, "is_published", None)
                 if callable(is_published) and not is_published():
@@ -311,12 +324,14 @@ class MqttClient:
                         topic,
                         PUBLISH_WAIT_TIMEOUT_SECONDS,
                     )
+                    return False
+        return True
 
     def publish_discovery(
         self,
         message: DiscoveryMessage,
-    ) -> None:
-        self.publish(
+    ) -> bool:
+        return self.publish(
             message.topic,
             message.payload,
             retain=message.retain,

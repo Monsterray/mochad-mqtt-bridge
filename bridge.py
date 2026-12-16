@@ -11,11 +11,12 @@ from __future__ import annotations
 import json
 import logging
 import os
+import queue
 import signal
 import threading
 import time
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -62,6 +63,7 @@ from version import BRIDGE_NAME, BRIDGE_VERSION
 _LOG = logging.getLogger(__name__)
 
 DEFAULT_HEALTH_FILE = "/config/mqtt-mochad-bridge.health"
+HEALTH_RECORD_VERSION = 1
 
 
 COMMAND_PAYLOADS = {
@@ -84,6 +86,7 @@ REPEATABLE_COMMANDS = {
 MAX_QUEUED_DEVICE_COMMANDS = 100
 MOCHAD_HEALTH_INTERVAL = 30.0
 MOCHAD_HEALTH_MAX_AGE = 60.0
+EXECUTOR_JOIN_TIMEOUT = 5.0
 
 
 @dataclass(slots=True)
@@ -113,6 +116,7 @@ class Bridge:
             Path(config.config_file) if config.config_file else None
         )
         self._config_file_signature = self._read_config_file_signature()
+        self._reload_discovery_pending = False
         self._next_config_reload_check = (
             time.monotonic() + config.config_reload_interval_seconds
         )
@@ -195,6 +199,7 @@ class Bridge:
                 host=config.mochad_host,
                 port=config.mochad_port,
                 debug_wire=config.debug_wire,
+                idle_timeout=config.mochad_idle_timeout_seconds,
             ),
         )
         self.discovery_registry = DiscoveryRegistry(
@@ -203,6 +208,9 @@ class Bridge:
         self._ensure_runtime_config_files()
         self._mochad_diagnostics = MochadDiagnostics()
         self._last_health_request = 0.0
+        self._health_lock = threading.Lock()
+        self._disconnected_since: float | None = None
+        self._last_event_time: float | None = None
         self._discovery_metadata: tuple | None = None
         _LOG.info(
             "Discovery cleanup enabled=%s registry_path=%s",
@@ -214,6 +222,7 @@ class Bridge:
 
         self._running = False
         self._stopping = False
+        self._shutdown_requested = False
         self._dropped_mqtt_publishes = 0
         self._drain_lock = threading.RLock()
         self._queued_device_commands: deque[SendDeviceCommandAction] = deque()
@@ -223,6 +232,20 @@ class Bridge:
         self._health_file = Path(
             os.getenv("BRIDGE_HEALTH_FILE", DEFAULT_HEALTH_FILE)
         )
+        # Serialize admission with shutdown and connection transitions.
+        self._admission = threading.Lock()
+        self._closed = False
+        self._generation = 0
+        self._socket_active = self.clients.mochad.connected
+        self._mqtt_generation = 0
+        self._lost_line_at: float | None = None
+        self._active_generation = 0
+        self._socket_generation = getattr(self.clients.mochad, "generation", None)
+        self._repeat: tuple[float, SendDeviceCommandAction, int] | None = None
+        self._executor_queue: queue.Queue[Callable[[], None] | None] = queue.Queue(
+            maxsize=256
+        )
+        self._executor_thread: threading.Thread | None = None
         self._wire_callbacks()
         _LOG.info(
             "Bridge initialized successfully elapsed=%.3fs",
@@ -257,6 +280,7 @@ class Bridge:
         started = time.monotonic()
         _LOG.info("Starting bridge transports")
         self._running = True
+        self._start_executor()
         _LOG.info(
             "Connecting to MQTT broker %s:%s",
             self.config.mqtt_host,
@@ -287,12 +311,20 @@ class Bridge:
         started = time.monotonic()
         _LOG.info("Bridge shutdown started")
         self._running = False
-        self._stopping = True
+        with self._admission:
+            self._stopping = True
+            self._closed = True
         self.clients.mochad.stop()
         _LOG.info(
             "mochad client stopped elapsed=%.3fs",
             time.monotonic() - started,
         )
+        self._stop_executor()
+        if self._executor_thread is not None:
+            # Never publish final retained state ahead of an in-flight task.
+            self._executor_thread.join()
+            self._executor_thread = None
+        self._discard_pending()
         self._publish_shutdown_status()
         self.clients.mqtt.disconnect()
         _LOG.info(
@@ -301,6 +333,128 @@ class Bridge:
         )
         self._write_health("stopped")
         _LOG.info("Bridge stopped elapsed=%.3fs", time.monotonic() - started)
+
+    def _start_executor(self) -> None:
+        thread = self._executor_thread
+        if thread is not None and thread.is_alive():
+            return
+        self._executor_thread = threading.Thread(
+            target=self._executor_loop,
+            name="bridge-executor",
+            daemon=True,
+        )
+        self._executor_thread.start()
+
+    def _discard_pending(self) -> None:
+        self._repeat = None
+        with self._devices_lock:
+            while self._queued_device_commands:
+                self.state.command_discarded(self._queued_device_commands.popleft())
+                self._dropped_device_commands += 1
+
+    def _enqueue_control(self, task: Callable[[], None] | None) -> None:
+        # Admission is locked. Make room for a transition or shutdown even
+        # when the worker is blocked and the callback budget is exhausted.
+        try:
+            self._executor_queue.put_nowait(task)
+        except queue.Full:
+            try:
+                self._executor_queue.get_nowait()
+                _LOG.warning("Dropped queued task for control event")
+            except queue.Empty:
+                pass
+            self._executor_queue.put_nowait(task)
+
+    def _stop_executor(self) -> None:
+        with self._admission:
+            self._closed = True
+            thread = self._executor_thread
+            if thread is None:
+                return
+            self._enqueue_control(None)
+        thread.join(timeout=EXECUTOR_JOIN_TIMEOUT)
+        if thread.is_alive():
+            dropped = 0
+            try:
+                while self._executor_queue.get_nowait() is not None:
+                    dropped += 1
+            except queue.Empty:
+                pass
+            self._executor_queue.put_nowait(None)
+            _LOG.warning(
+                "Bridge executor did not stop in %.1fs; dropped %d queued task(s)",
+                EXECUTOR_JOIN_TIMEOUT,
+                dropped,
+            )
+            return
+        self._executor_thread = None
+
+    def _executor_loop(self) -> None:
+        while True:
+            repeat = self._repeat
+            timeout = max(0, repeat[0] - time.monotonic()) if repeat else None
+            try:
+                task = self._executor_queue.get(timeout=timeout)
+            except queue.Empty:
+                task = self._resume_repeat
+            if task is None:
+                return
+            try:
+                task()
+            except Exception:
+                _LOG.exception("Bridge executor task failed")
+
+    def _submit(
+        self, task: Callable[..., None], *args,
+        transition: str | None = None,
+        command: bool = False,
+        received: float | None = None,
+    ) -> None:
+        if received is not None:
+            args = (*args, received)
+        else:
+            received = time.monotonic()
+        with self._admission:
+            if self._closed or self._stopping:
+                return
+            if transition in ("connect", "disconnect"):
+                self._generation += 1
+            if transition == "mqtt":
+                self._mqtt_generation += 1
+            generation = self._generation
+            mqtt_generation = self._mqtt_generation
+
+            def run() -> None:
+                if self._stopping:
+                    return
+                if (transition == "mqtt" or command) and mqtt_generation != self._mqtt_generation:
+                    _LOG.warning("Discarding callback from previous MQTT connection")
+                    return
+                if transition not in ("mqtt", "disconnect") and generation != self._generation:
+                    _LOG.warning("Discarding callback from previous mochad connection")
+                    return
+                if command and time.monotonic() - received >= self.config.command_queue_ttl_seconds:
+                    with self._devices_lock:
+                        self._expired_device_commands += 1
+                    _LOG.warning("Discarding expired command before processing")
+                    return
+                if transition in ("connect", "disconnect"):
+                    self._active_generation = generation
+                task(*args)
+
+            if self._executor_thread is not None:
+                if transition:
+                    self._enqueue_control(run)
+                else:
+                    try:
+                        self._executor_queue.put_nowait(run)
+                    except queue.Full:
+                        if not command:
+                            # A lost line could have revoked USB readiness.
+                            self._lost_line_at = received
+                        _LOG.warning("Dropped callback because bridge executor is full")
+                return
+        run()
 
     def _publish_shutdown_status(self) -> None:
         if not self.clients.mqtt.connected:
@@ -328,15 +482,31 @@ class Bridge:
         )
 
     def run_forever(self) -> None:
-        self.start()
+        try:
+            self.start()
+            while self._running and not self._shutdown_requested:
+                for step in (
+                    self._check_config_file_reload,
+                    self._poll_mochad_health,
+                    self._write_running_health,
+                ):
+                    if self._shutdown_requested:
+                        break
+                    try:
+                        step()
+                    except Exception:
+                        _LOG.exception(
+                            "Bridge maintenance step failed step=%s",
+                            getattr(step, "__name__", step),
+                        )
+                if self._running and not self._shutdown_requested:
+                    time.sleep(1)
+        finally:
+            if not self._stopping:
+                self.stop()
 
-        while self._running:
-            self._check_config_file_reload()
-            self._poll_mochad_health()
-            self._write_health(
-                "running" if self.state.available else "starting"
-            )
-            time.sleep(1)
+    def _write_running_health(self) -> None:
+        self._write_health("running" if self.state.available else "starting")
 
     def run(self) -> None:
         self._install_signal_handlers()
@@ -566,9 +736,17 @@ class Bridge:
         )
         return True
 
+    def _dropped_mqtt_publish_total(self) -> int:
+        """Publishes dropped while disconnected plus those paho refused."""
+        refused = getattr(self.clients.mqtt, "publish_failures", 0)
+        return getattr(self, "_dropped_mqtt_publishes", 0) + (
+            refused if isinstance(refused, int) else 0
+        )
+
     def _send_device_command(
         self,
         action: SendDeviceCommandAction,
+        first_attempt: int = 1,
     ) -> None:
         device = self._device_config(action.address)
         repeats = (
@@ -582,7 +760,7 @@ class Bridge:
             action.command,
         )
 
-        for attempt in range(1, repeats + 1):
+        for attempt in range(first_attempt, repeats + 1):
             if attempt > 1 and (
                 self._expired(action) or self._device_command_queue_reason()
             ):
@@ -595,7 +773,10 @@ class Bridge:
                 repeats,
             )
             try:
-                self.clients.mochad.send_line(line)
+                if self._socket_generation is None:
+                    self.clients.mochad.send_line(line)
+                else:
+                    self.clients.mochad.send_line(line, generation=self._socket_generation)
             except (ConnectionError, OSError):
                 if attempt == 1:
                     raise
@@ -604,15 +785,34 @@ class Bridge:
             if attempt == 1:
                 self.execute_actions(self.state.command_sent(action))
 
-            if attempt < repeats and delay_seconds > 0:
-                time.sleep(delay_seconds)
+            if attempt < repeats:
+                if self._executor_thread is not None:
+                    self._repeat = (time.monotonic() + delay_seconds, action, attempt + 1)
+                    return
+                if delay_seconds:
+                    time.sleep(delay_seconds)
+
+    def _resume_repeat(self) -> None:
+        if self._repeat is None or self._stopping:
+            return
+        _, action, attempt = self._repeat
+        self._repeat = None
+        self._send_device_command(action, attempt)
+        self._flush_queued_device_commands()
 
     def _device_command_queue_reason(self) -> str | None:
+        if self._stopping or self._active_generation != self._generation:
+            return "mochad connection changing"
         if not self.clients.mochad.connected:
             return "mochad disconnected"
 
         with self._devices_lock:
             diagnostics = self._mochad_diagnostics
+            if self._lost_line_at is not None and (
+                diagnostics.health_updated_monotonic is None
+                or diagnostics.health_updated_monotonic <= self._lost_line_at
+            ):
+                return "mochad input dropped; waiting for fresh health"
             if self._mochad_health_supported() and not self._mochad_health_fresh():
                 return "mochad USB health awaiting fresh response"
             if diagnostics.usb_connected is False:
@@ -637,6 +837,8 @@ class Bridge:
             with self._devices_lock:
                 pending = self._queued_device_commands
                 if action.stateful and action.command in REPEATABLE_COMMANDS:
+                    if self._repeat and self._repeat[1].address == action.address:
+                        self._repeat = None
                     for older in tuple(pending):
                         if (older.address == action.address and older.stateful
                                 and older.command in REPEATABLE_COMMANDS):
@@ -681,7 +883,7 @@ class Bridge:
     def _flush_queued_device_commands(self) -> None:
         with self._drain_lock:
             pending = self._queued_device_commands
-            while pending:
+            while pending and self._repeat is None:
                 self._expire_queued_device_commands()
                 if not pending or self._device_command_queue_reason():
                     return
@@ -730,13 +932,16 @@ class Bridge:
         signum,
         frame,
     ) -> None:
-        _LOG.info("Stopping bridge")
-        self.stop()
+        self._shutdown_requested = True
 
     def _on_mqtt_command(
         self,
         message: MqttCommandMessage,
     ) -> None:
+        received = time.monotonic()
+        self._submit(self._process_mqtt_command, message, command=True, received=received)
+
+    def _process_mqtt_command(self, message: MqttCommandMessage, received: float) -> None:
         try:
             topic_address = Topics.parse_command_topic(
                 message.topic,
@@ -834,15 +1039,15 @@ class Bridge:
             )
             return
 
-        self.execute_actions(
-            self.state.request_command(
-                address,
-                command,
-                time.monotonic(),
-            )
-        )
+        self.execute_actions(self.state.request_command(address, command, received))
 
     def _on_mqtt_bridge_command(
+        self,
+        message: MqttBridgeCommandMessage,
+    ) -> None:
+        self._submit(self._process_mqtt_bridge_command, message, command=True)
+
+    def _process_mqtt_bridge_command(
         self,
         message: MqttBridgeCommandMessage,
     ) -> None:
@@ -990,6 +1195,9 @@ class Bridge:
         )
 
     def _on_mqtt_connected(self) -> None:
+        self._submit(self._process_mqtt_connected, transition="mqtt")
+
+    def _process_mqtt_connected(self) -> None:
         _LOG.info("MQTT connected")
         self.execute_actions(self.state.mqtt_connected())
         self._publish_bridge_diagnostic_discovery()
@@ -1005,6 +1213,15 @@ class Bridge:
         if self._stopping:
             _LOG.info("MQTT connection closed during bridge shutdown")
             return
+        self._submit(self._process_mqtt_disconnected, reason_code, transition="mqtt")
+
+    def _process_mqtt_disconnected(
+        self,
+        reason_code: int | None = None,
+    ) -> None:
+        if self._stopping:
+            _LOG.info("MQTT connection closed during bridge shutdown")
+            return
 
         _LOG.warning("MQTT disconnected reason_code=%s", reason_code)
 
@@ -1012,9 +1229,19 @@ class Bridge:
         self._write_health("starting")
 
     def _on_mochad_connected(self) -> None:
+        self._submit(self._process_mochad_connected, transition="connect")
+
+    def _process_mochad_connected(self) -> None:
         _LOG.info("mochad connected")
+        # A processed disconnect already removed the previous socket's work.
+        # Keep requests explicitly queued while offline.
+        if self._socket_active:
+            self._discard_pending()
+        self._socket_active = True
+        self._socket_generation = getattr(self.clients.mochad, "generation", None)
         self._last_health_request = time.monotonic()
-        self._mochad_diagnostics.health_updated_monotonic = None
+        with self._devices_lock:
+            self._mochad_diagnostics.health_updated_monotonic = None
         self.execute_actions(self.state.mochad_connected())
         self._request_mochad_diagnostics()
         self._write_health(
@@ -1028,16 +1255,29 @@ class Bridge:
         if self._stopping:
             _LOG.info("mochad connection closed during bridge shutdown")
             return
+        self._submit(self._process_mochad_disconnected, error, transition="disconnect")
+
+    def _process_mochad_disconnected(
+        self,
+        error: Exception | None = None,
+    ) -> None:
+        if self._stopping:
+            _LOG.info("mochad connection closed during bridge shutdown")
+            return
         if error is not None:
             _LOG.warning("mochad disconnected: %s", error)
         else:
             _LOG.warning("mochad disconnected")
 
-        self._mochad_diagnostics.usb_connected = None
-        self._mochad_diagnostics.endpoints_ready = None
-        self._mochad_diagnostics.transfers_ready = None
-        self._mochad_diagnostics.health_updated_monotonic = None
-        self._mochad_diagnostics.last_updated = time.time()
+        self._discard_pending()
+        self._socket_generation = None
+        self._socket_active = False
+        with self._devices_lock:
+            self._mochad_diagnostics.usb_connected = None
+            self._mochad_diagnostics.endpoints_ready = None
+            self._mochad_diagnostics.transfers_ready = None
+            self._mochad_diagnostics.health_updated_monotonic = None
+            self._mochad_diagnostics.last_updated = time.time()
         self.execute_actions(self.state.mochad_disconnected())
         self._write_health("starting")
 
@@ -1045,10 +1285,20 @@ class Bridge:
         self,
         line: str,
     ) -> None:
+        received = time.monotonic()
+        self._submit(self._process_mochad_line, line, received=received)
+
+    def _process_mochad_line(
+        self,
+        line: str,
+        received: float | None = None,
+    ) -> None:
         line = line.strip("\r\n")
         _LOG.debug("mochad line received raw=%s", line)
+        delay = 0 if received is None else time.monotonic() - received
+        self._last_event_time = time.time() - delay
 
-        if self._handle_mochad_diagnostic_line(line):
+        if self._handle_mochad_diagnostic_line(line, received):
             return
 
         event = self.parser.parse_line(line)
@@ -1058,21 +1308,69 @@ class Bridge:
         )
         self.execute_actions(self.state.apply(event))
 
+    def _health_record(self, status: str, now: float) -> dict:
+        mqtt_connected = bool(self.clients.mqtt.connected)
+        mochad_connected = bool(self.clients.mochad.connected)
+        if mqtt_connected and mochad_connected:
+            self._disconnected_since = None
+        elif self._disconnected_since is None:
+            self._disconnected_since = now
+
+        with self._devices_lock:
+            diagnostics = self._mochad_diagnostics
+            known = (
+                diagnostics.usb_connected,
+                diagnostics.endpoints_ready,
+                diagnostics.transfers_ready,
+            )
+            usb_updated = diagnostics.health_updated_monotonic
+            usb_age = None if usb_updated is None else round(time.monotonic() - usb_updated, 1)
+            usb_ready = None if usb_age is None or None in known else all(known)
+        return {
+            "version": HEALTH_RECORD_VERSION,
+            "status": status,
+            "timestamp": round(now, 3),
+            "mqtt_connected": mqtt_connected,
+            "mochad_connected": mochad_connected,
+            "disconnected_since": (
+                None
+                if self._disconnected_since is None
+                else round(self._disconnected_since, 3)
+            ),
+            "usb_ready": usb_ready,
+            "usb_health_age_seconds": usb_age,
+            "last_event_timestamp": self._last_event_time,
+            "dropped_mqtt_publishes": self._dropped_mqtt_publish_total(),
+            "dropped_device_commands": self._dropped_device_commands,
+            "expired_device_commands": self._expired_device_commands,
+        }
+
     def _write_health(
         self,
         status: str,
     ) -> None:
-        try:
-            self._health_file.write_text(
-                f"{status} {time.time():.3f}\n",
-                encoding="utf-8",
+        """Write the health record. One writer at a time; replace is atomic."""
+        with self._health_lock:
+            temp = self._health_file.with_name(
+                f".{self._health_file.name}.tmp"
             )
-        except OSError as exc:
-            _LOG.warning(
-                "Could not write bridge health file path=%s error=%s",
-                self._health_file,
-                exc,
-            )
+            try:
+                record = self._health_record(status, time.time())
+                temp.write_text(
+                    json.dumps(record, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                )
+                os.replace(temp, self._health_file)
+            except OSError as exc:
+                _LOG.warning(
+                    "Could not write bridge health file path=%s error=%s",
+                    self._health_file,
+                    exc,
+                )
+                try:
+                    temp.unlink()
+                except OSError:
+                    pass
 
     def _check_config_file_reload(
         self,
@@ -1091,21 +1389,31 @@ class Bridge:
         )
         signature = self._read_config_file_signature()
 
-        if not force and signature == self._config_file_signature:
-            return
+        if force or signature != self._config_file_signature:
+            try:
+                self._apply_runtime_config(load_config())
+            except Exception as exc:
+                _LOG.warning(
+                    "Config file reload skipped, keeping the previous config path=%s error=%s",
+                    self._config_file_path,
+                    exc,
+                    exc_info=not isinstance(exc, ConfigError),
+                )
+                return
+            self._config_file_signature = signature
 
-        try:
-            new_config = load_config()
-        except ConfigError as exc:
-            _LOG.warning(
-                "Config file reload skipped path=%s error=%s",
-                self._config_file_path,
-                exc,
-            )
-            return
-
-        self._apply_runtime_config(new_config)
-        self._config_file_signature = signature
+        if self._reload_discovery_pending and self.clients.mqtt.connected:
+            try:
+                self._publish_current_discovery()
+                cleanup = self._run_discovery_cleanup(force=False)
+                if not cleanup["success"]:
+                    _LOG.warning("Config accepted. Discovery cleanup will retry")
+                    return
+                self.clients.mqtt.publish_status(self._bridge_status_payload(), retain=True)
+            except Exception:
+                _LOG.exception("Config accepted. Retrying discovery on the next reload check")
+            else:
+                self._reload_discovery_pending = False
 
     def _apply_runtime_config(
         self,
@@ -1138,6 +1446,7 @@ class Bridge:
                 ),
             )
             self.devices = new_devices
+            self._reload_discovery_pending = True
         _LOG.info(
             "Config file reloaded devices=%d friendly_names=%s "
             "allow_experimental_profiles=%s",
@@ -1145,19 +1454,6 @@ class Bridge:
             self.config.use_friendly_names,
             self.config.allow_experimental_profiles,
         )
-
-        if self.clients.mqtt.connected:
-            published = self._publish_current_discovery()
-            cleanup = self._run_discovery_cleanup(force=False)
-            self.clients.mqtt.publish_status(
-                self._bridge_status_payload(),
-                retain=True,
-            )
-            _LOG.info(
-                "Config reload discovery updated published=%d cleanup_success=%s",
-                published,
-                cleanup.get("success"),
-            )
 
     def _read_config_file_signature(
         self,
@@ -1252,7 +1548,8 @@ class Bridge:
                 message.topic,
                 message.retain,
             )
-            self.clients.mqtt.publish_discovery(message)
+            if self.clients.mqtt.publish_discovery(message) is False:
+                raise ConnectionError(f"MQTT rejected discovery for {message.topic}")
 
         self._discovery_metadata = self._current_discovery_metadata()
         return len(messages)
@@ -1283,9 +1580,8 @@ class Bridge:
                 "MQTT clear obsolete discovery topic=%s",
                 topic,
             )
-            self.clients.mqtt.publish_discovery(
-                self._empty_discovery_message(topic)
-            )
+            if self.clients.mqtt.publish_discovery(self._empty_discovery_message(topic)) is False:
+                return {"success": False, "message": f"MQTT rejected cleanup for {topic}"}
 
         if not force and not self.config.discovery_cleanup:
             try:
@@ -1342,9 +1638,8 @@ class Bridge:
                 "MQTT clear stale discovery topic=%s",
                 topic,
             )
-            self.clients.mqtt.publish_discovery(
-                self._empty_discovery_message(topic)
-            )
+            if self.clients.mqtt.publish_discovery(self._empty_discovery_message(topic)) is False:
+                return {"success": False, "message": f"MQTT rejected cleanup for {topic}"}
 
         if not self._save_discovery_registry(desired_topics):
             return {
@@ -1507,7 +1802,7 @@ class Bridge:
             if self.clients.mqtt.connected:
                 self.clients.mqtt.publish_status(self._bridge_status_payload(), retain=True)
         try:
-            self.clients.mochad.send_line("health")
+            self.clients.mochad.send_line("health", expect_reply=True)
         except (ConnectionError, OSError) as exc:
             _LOG.warning("mochad health refresh failed: %s", exc)
 
@@ -1518,6 +1813,7 @@ class Bridge:
     def _handle_mochad_diagnostic_line(
         self,
         line: str,
+        received: float | None = None,
     ) -> bool:
         if not line.startswith("{"):
             return False
@@ -1541,7 +1837,11 @@ class Bridge:
                 self._mochad_diagnostics.endpoints_ready,
                 self._mochad_diagnostics.transfers_ready,
             )
-            self._merge_mochad_diagnostics(payload)
+            if (kind == "health" and received is not None
+                    and time.monotonic() - received >= MOCHAD_HEALTH_MAX_AGE):
+                _LOG.warning("Discarding stale mochad health response")
+                return True
+            self._merge_mochad_diagnostics(payload, received)
             health_changed = previous_health != (
                 self._mochad_diagnostics.usb_connected,
                 self._mochad_diagnostics.endpoints_ready,
@@ -1593,6 +1893,7 @@ class Bridge:
     def _merge_mochad_diagnostics(
         self,
         payload: dict,
+        received: float | None = None,
     ) -> None:
         diagnostics = self._mochad_diagnostics
         diagnostics.last_updated = time.time()
@@ -1601,9 +1902,10 @@ class Bridge:
             valid = type(payload.get("usb_connected")) is bool and all(
                 type(payload[field]) is bool for field in ready_fields if field in payload
             )
-            diagnostics.health_updated_monotonic = time.monotonic() if valid else None
+            sample = time.monotonic() if received is None else received
+            diagnostics.health_updated_monotonic = sample if valid else None
             if valid:
-                diagnostics.health_last_updated = diagnostics.last_updated
+                diagnostics.health_last_updated = diagnostics.last_updated - (time.monotonic() - sample)
 
         for field_name in (
             "daemon",
@@ -1680,11 +1982,7 @@ class Bridge:
                     for confirmation in PhysicalConfirmation
                 },
             },
-            "dropped_mqtt_publishes": getattr(
-                self,
-                "_dropped_mqtt_publishes",
-                0,
-            ),
+            "dropped_mqtt_publishes": self._dropped_mqtt_publish_total(),
             **self._queue_status(),
             "mqtt": self._mqtt_status_payload(),
             "mochad": self._mochad_diagnostics_payload(),
