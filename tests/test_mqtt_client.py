@@ -366,5 +366,67 @@ class MqttClientRoutingTests(unittest.TestCase):
         self.assertIn(("wait_for_publish", 5.0), fake.calls)
 
 
+class _Reason:
+    def __init__(self, value, name, failure):
+        self.value = value
+        self.name = name
+        self.is_failure = failure
+
+    def __int__(self):
+        return self.value
+
+    def __str__(self):
+        return self.name
+
+
+class ConnackAndAuthTests(unittest.TestCase):
+    def _client(self):
+        fake = AsyncFakePahoClient()
+        client = MqttClient(host="mosquitto", client_factory=lambda cid: fake)
+        called = []
+        client.set_connect_callback(lambda: called.append(True))
+        return fake, client, called
+
+    def test_refused_connack_stays_disconnected_and_logs_reason(self):
+        fake, client, called = self._client()
+        refused = _Reason(135, "Not authorized", True)
+
+        with self.assertLogs("mqtt_client", level="ERROR") as logs:
+            client._on_connect(fake, None, None, refused, None)
+
+        self.assertFalse(client.connected)
+        self.assertEqual(called, [])
+        self.assertEqual(fake.subscriptions, [])
+        output = " ".join(logs.output)
+        self.assertIn("connection refused", output)
+        self.assertIn("code=135", output)
+
+    def test_successful_connack_still_connects(self):
+        fake, client, called = self._client()
+        client._on_connect(fake, None, None, _Reason(0, "Success", False), None)
+        self.assertTrue(client.connected)
+        self.assertEqual(called, [True])
+
+    def test_code_128_is_not_labeled_authorization(self):
+        fake, client, _ = self._client()
+        with self.assertLogs("mqtt_client", level="INFO") as logs:
+            client._on_disconnect(
+                fake, None, None, _Reason(128, "Unspecified error", True), None
+            )
+        output = " ".join(logs.output)
+        self.assertNotIn("authorization failed", output)
+        self.assertIn("code=128", output)
+
+    def test_codes_134_and_135_are_authorization_failures(self):
+        for code, name in ((134, "Bad user name or password"), (135, "Not authorized")):
+            fake, client, _ = self._client()
+            with self.assertLogs("mqtt_client", level="INFO") as logs:
+                client._on_disconnect(
+                    fake, None, None, _Reason(code, name, True), None
+                )
+            output = " ".join(logs.output)
+            self.assertIn("authorization failed code=%d" % code, output)
+
+
 if __name__ == "__main__":
     unittest.main()

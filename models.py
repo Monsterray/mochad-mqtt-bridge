@@ -323,6 +323,8 @@ class DeviceState:
 
     pending_command: Command | None = None
 
+    pending_request: SendDeviceCommandAction | None = None
+
     discovered: bool = False
 
     available: bool = False
@@ -459,6 +461,10 @@ class MochadDiagnostics:
     listeners: dict = field(default_factory=dict)
 
     last_updated: float | None = None
+
+    health_last_updated: float | None = None
+
+    health_updated_monotonic: float | None = None
 
 
 class ConnectionState(Enum):
@@ -691,6 +697,10 @@ class SendDeviceCommandAction(BridgeAction):
     address: str
 
     command: Command
+
+    received_at: float
+
+    stateful: bool
 
 
 @dataclass(slots=True, frozen=True)

@@ -125,10 +125,11 @@ class StateManager:
                 f"Unsupported state event {type(event).__name__}."
             )
 
-    def optimistic_update(
+    def request_command(
         self,
         address: str,
         command: Command,
+        received_at: float,
     ) -> list[BridgeAction]:
         """
         Record a requested outbound device command.
@@ -143,19 +144,30 @@ class StateManager:
             if command not in device.supported_commands:
                 return []
 
+            request = SendDeviceCommandAction(
+                state.address, command, received_at, device.stateful
+            )
             state.pending_command = command
+            state.pending_request = request
+            return [*self._discovery_actions(state), request]
+
+    def command_discarded(self, request: SendDeviceCommandAction) -> None:
+        with self._lock:
+            state = self._devices.get(request.address)
+            if state is not None and state.pending_request is request:
+                state.pending_command = None
+                state.pending_request = None
+
+    def command_sent(self, request: SendDeviceCommandAction) -> list[BridgeAction]:
+        """Only a successful first write justifies a sent event or assumption."""
+        with self._lock:
+            state = self._ensure_device(request.address)
+            command = request.command
             state.last_command_sent = command
             self._statistics.commands_sent += 1
-
-            actions = self._discovery_actions(state)
-            actions.append(
-                SendDeviceCommandAction(
-                    address=state.address,
-                    command=command,
-                )
-            )
-
-            if not device.stateful:
+            actions: list[BridgeAction] = []
+            if not request.stateful:
+                self.command_discarded(request)
                 actions.append(
                     PublishCommandEventAction(
                         address=state.address,
@@ -176,6 +188,8 @@ class StateManager:
                 )
                 return actions
 
+            if state.pending_request is not request:
+                return []
             if self._optimistic_updates:
                 actions.extend(
                     self._set_device_state(
@@ -645,6 +659,7 @@ class StateManager:
     ) -> None:
         if state.pending_command == command:
             state.pending_command = None
+            state.pending_request = None
 
     def _bridge_available(self) -> bool:
         self._available = self._mqtt_connected and self._mochad_connected
