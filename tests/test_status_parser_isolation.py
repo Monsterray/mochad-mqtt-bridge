@@ -192,3 +192,21 @@ class BridgeStatusIsolationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_rf_noise_is_ignored_and_unknown_warnings_are_limited(caplog):
+    from unittest.mock import patch
+    from models import IgnoredRfEvent
+
+    bridge = Bridge(minimal_config(), mqtt_client=FakeMqttClient(), mochad_client=FakeMochadClient())
+    with caplog.at_level('DEBUG'), patch('bridge.time.monotonic', side_effect=[1, 2, 301]):
+        for line in ('Unknown RF camera command', '07/11 12:00:00 Rx RFCAM CamUp',
+                     '07/11 12:00:00 Rx RFSEC Addr: 0x12 Func: Alert'):
+            assert isinstance(bridge.parser.parse_line(line), IgnoredRfEvent)
+            bridge._process_mochad_line(line)
+        for _ in range(3):
+            bridge._process_mochad_line('unexpected line')
+    assert bridge._ignored_rf_count == 3
+    warnings = [r.message for r in caplog.records if r.levelname == 'WARNING']
+    assert len(warnings) == 2
+    assert 'suppressed=1' in warnings[-1]

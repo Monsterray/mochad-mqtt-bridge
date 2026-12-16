@@ -430,3 +430,17 @@ class ConnackAndAuthTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_untrusted_payload_is_escaped_capped_and_oversize_dropped(caplog):
+    fake = FakePahoClient()
+    client = MqttClient(host='mosquitto', client_factory=lambda _: fake, debug_wire=True)
+    received = []
+    client.set_command_callback(received.append)
+    with caplog.at_level('DEBUG'):
+        client._on_message(fake, None, FakeMessage('x10/A1/command', b'ON\n' + b'x' * 200))
+        client._on_message(fake, None, FakeMessage('x10/A1/command', b'x' * 257))
+    assert len(received) == 1
+    assert all('\n' not in record.message for record in caplog.records)
+    assert 'x' * 65 not in caplog.text
+    assert sum('oversized' in record.message for record in caplog.records) == 1
